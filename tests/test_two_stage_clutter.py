@@ -107,7 +107,7 @@ def test_chunked_iq_error_is_double_precision_and_profiles_shift(experiment, mon
     assert profiles[1]["peak_shift_m"] is None
 
 
-def test_full_pipeline_smoke_compact_output(experiment, capsys):
+def test_full_pipeline_smoke_prints_no_diagnostics(experiment, capsys):
     report = experiment.run(
         grid=3, elements=4, angles=2, frames=7, rank_start=2, rank_stop=7, density=[8, 16], frame_chunk=3, repeat=1
     )
@@ -123,7 +123,6 @@ def test_full_pipeline_smoke_compact_output(experiment, capsys):
             assert trial["stages_ms"]["packing_ms"] == 0
             assert trial["plane_depths"] > 1 and trial["two_stage_scratch_bytes"] > 0
     text = capsys.readouterr().out
-    assert "Matched channel-filtered" in text and "2-stage 8" in text
     assert '"basis"' not in text and '"telemetry_' not in text
     assert len(text.splitlines()) < 50
 

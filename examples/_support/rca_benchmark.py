@@ -1,4 +1,7 @@
-"""All-method reconstruction suite with the historical common-phase reference."""
+"""All-method reconstruction suite with the historical common-phase reference.
+
+Returns diagnostics only; ``benchmark.py`` renders every suite uniformly.
+"""
 
 from dataclasses import asdict, dataclass
 from random import Random
@@ -6,7 +9,6 @@ from time import perf_counter
 
 import numpy as np
 from rich.console import Console
-from rich.table import Table
 
 from rcabeam import ensemble_pd_from_channels
 from rcabeam.sim import delay_rca_channels
@@ -74,43 +76,6 @@ def _matrix_reference(grid, geom, frames, nsamp, bus, repeat=REPEAT):
     return Timing(elapsed * 1e3, upload * 1e3)
 
 
-def _render(timings, power_error, repeat=REPEAT):
-    table = Table(title=f"Beamformer benchmark · best of {repeat} warmed trials")
-    table.add_column("Method", style="bold")
-    table.add_column("Total ms", justify="right")
-    table.add_column("H2D ms", justify="right")
-    table.add_column("vs OPW", justify="right")
-    table.add_column("Note")
-    for method, name in METHODS.items():
-        timing = timings[method]
-        note = {
-            "two_stage": f"Approx.; power RMS error {power_error:.1%}",
-            "st_sw": "2 interleaved subsets",
-            "dmas": "Signed response, not power",
-        }.get(method, "")
-        table.add_row(
-            name,
-            f"{timing.total_ms:.1f}",
-            f"{timing.upload_ms:.1f}",
-            f"{timings['opw'].total_ms / timing.total_ms:.2f}x",
-            note,
-        )
-    matrix = timings["matrix"]
-    table.add_row(
-        "mach FPM reference",
-        f"{matrix.total_ms:.1f}" if matrix else "skipped",
-        f"{matrix.upload_ms:.1f}" if matrix else "—",
-        "—",
-        "Different acquisition/grid" if matrix else "Install the matrix extra",
-    )
-    console.print(table)
-    console.print(
-        "[dim]Total includes allocations, raw H2D, reconstruction/reduction and final D2H.\n"
-        "H2D is host wall time from the same best trial, not hardware DMA.\n"
-        "Unfiltered synthetic volumes; nonlinear methods have different output scales.[/dim]"
-    )
-
-
 def main(*, grid=80, elements=80, angles=16, frames=200, repeat=REPEAT):
     """Run every method; retain the historical paired best-of timing summary."""
     if min(grid, elements, angles, repeat) < 1 or frames < 2:
@@ -118,11 +83,6 @@ def main(*, grid=80, elements=80, angles=16, frames=200, repeat=REPEAT):
     import cupy as cp
 
     bus = cp.cuda.Device().pci_bus_id
-    console.print(
-        f"[bold]RCA:[/bold] {elements}+{elements} elements · {angles}+{angles} angles · {frames} frames · 15 MHz\n"
-        f"{grid}x{grid}x157 voxels (x/y/z) · 4-12 mm · 20 MS/s · 368 IQ samples\n"
-        "Two-stage: 8 samples/wavelength, 32-frame chunks. FPM: 32x32, 5 waves, 94x94x157."
-    )
     with console.status("Simulating shared acquisition…"):
         raw, steering, axes, geom = ensemble_scene(grid, elements, angles, frames)
     shape = tuple(len(axis) for axis in axes)
@@ -175,7 +135,6 @@ def main(*, grid=80, elements=80, angles=16, frames=200, repeat=REPEAT):
         status.update("FPM reference…")
         timings["matrix"] = _matrix_reference(axes, geom, raw[0].shape[-1], raw[0].shape[0], bus, repeat)
     cp.get_default_memory_pool().free_all_blocks()
-    _render(timings, power_error, repeat)
     return {
         "stage": "unfiltered_reconstruction",
         "shape": list(shape),

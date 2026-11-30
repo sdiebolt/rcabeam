@@ -49,7 +49,8 @@ iq = beamform_ensemble(rc, cr, angles, t_start, (x, z, y), geom)  # adds a frame
 ## Examples
 
 ```bash
-uv run --no-sync examples/benchmark.py   # compare all methods; --output report.json to save
+uv run --no-sync examples/benchmark.py --output after.json   # time all methods and save a report
+uv run --no-sync examples/benchmark.py --compare before.json after.json   # per-method changes, no GPU needed
 uv run --no-sync examples/visualize.py   # five point targets in napari
 ```
 

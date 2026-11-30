@@ -6,12 +6,10 @@ D2H for each pipeline. Image-domain basis changes are deliberately excluded.
 """
 
 import os
-from statistics import median
 
 import cupy as cp
 import numpy as np
 from rich.console import Console
-from rich.table import Table
 
 from rcabeam.gpu import OpwWorkspace
 from rcabeam.gpu_clutter import _mean_power, apply_temporal_filter, svd_reference
@@ -261,8 +259,6 @@ def compare(raw, scene, densities, *, rank_start, rank_stop, frame_chunk, repeat
 def run(*, grid, elements, angles, frames, repeat, rank_start, rank_stop, density, frame_chunk):
     bus = cp.cuda.Device().pci_bus_id
     console = Console()
-    console.print(f"Channel SVD64 + OPW / two-stage | {frames} frames | retain [{rank_start}, {rank_stop})")
-    console.print("Synthetic fixed-position tissue/blood/noise; two-stage is approximate, not validated acquired flow.")
     with monitor_gpu(bus):
         scene = clutter_scene(grid, elements, angles, frames)
         raw = scene.channels()
@@ -277,40 +273,6 @@ def run(*, grid, elements, angles, frames, repeat, rank_start, rank_stop, densit
             repeat=repeat,
             bus=bus,
         )
-    table = Table(title="Matched channel-filtered reconstruction")
-    for label in ("Pipeline", "Total ms", "Recon ms", "PD err", "B IQ err", "B power", "T err/B"):
-        table.add_column(label, justify="left" if label == "Pipeline" else "right")
-    for key, record in results["cases"].items():
-        label = "OPW" if key == "conventional" else f"2-stage {record['samples_per_wavelength']:g}"
-        if "skipped" in record or "failed" in record:
-            table.add_row(label, "skipped" if "skipped" in record else "failed", "-", "-", "-", "-", "-")
-            continue
-        metrics = record["quality"]
-
-        def percent(value):
-            return f"{value:.2%}" if value is not None else "N/A"
-
-        table.add_row(
-            label,
-            f"{median(t['total_ms'] for t in record['trials']):.2f}",
-            f"{median(t['stages_ms']['beamforming_ms'] for t in record['trials']):.2f}",
-            percent(metrics["mixture"]["pd_relative_l2"]),
-            percent(metrics["blood"]["iq_relative_l2"]),
-            percent(metrics["blood"]["power_ratio_vs_conventional"]),
-            f"{metrics['tissue']['iq_error_over_reference_blood']:.2g}"
-            if metrics["tissue"]["iq_error_over_reference_blood"] is not None
-            else "N/A",
-        )
-    console.print(table)
-    console.print(
-        "Errors: full-volume quality checks with one fixed SVD64 mixture basis and identical filtered channels.\n"
-        "B power: relative to conventional filtered blood. T err/B: tissue IQ error / conventional filtered blood norm.\n"
-        "Totals include fresh filtering, allocations, transfers and PD; quality/JIT warm-up excluded.\n"
-        "Blood spatial profiles are multi-target diagnostics, not isolated PSFs. No acceptance threshold applied."
-    )
-    for key, record in results["cases"].items():
-        if "skipped" in record or "failed" in record:
-            console.print(f"{key}: {record.get('skipped', record.get('failed'))}", markup=False)
     report = {
         "stage": "two_stage_channel_clutter",
         "rank_start": rank_start,

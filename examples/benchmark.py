@@ -2,8 +2,11 @@
 
 import importlib
 import math
+from pathlib import Path
 
 from _support.benchmark_cli import save_report, workload, workload_parser
+from _support.report import build_report, compare, load, render
+from rich.console import Console
 
 SUITES = ("reconstruction", "pipeline", "xdoppler-rc-fmas", "st-sw", "dmas")
 
@@ -15,8 +18,22 @@ def main(argv=None):
         "--density", type=float, nargs="+", default=[8, 16, 32], help="Two-stage OPW samples per wavelength"
     )
     parser.add_argument("--frame-chunk", type=int, default=32, help="Two-stage pipeline chunk; default: 32")
+    parser.add_argument(
+        "--compare",
+        nargs=2,
+        type=Path,
+        metavar=("BEFORE", "AFTER"),
+        help="Compare two saved reports (from --output) instead of running a benchmark",
+    )
     parser.add_argument("--dmas-frame-chunk", type=int, default=128, help="Frames per hybrid DMAS batch (default: 128)")
     args = parser.parse_args(argv)
+    if args.compare:
+        before, after = (load(path) for path in args.compare)
+        try:
+            compare(Console(), before, after, labels=tuple(path.name for path in args.compare))
+        except ValueError as error:
+            parser.error(str(error))
+        return None
     common, filtered = workload(parser, args)
     if args.angles < 2:
         parser.error("St-SW requires at least two angles")
@@ -42,9 +59,19 @@ def main(argv=None):
                 options["frame_chunk"] = args.dmas_frame_chunk
             result = importlib.import_module("_support.approximation_benchmark").run(**options)
         report["suites"][suite] = result
-    print(
-        "Targets for 200 frames / 500 Hz: 400 ms reconstruction-only; 400 ms complete pipeline including filtering/transfers."
+    suites = report["suites"]
+    shape = suites.get("reconstruction", {}).get("shape")
+    description = dict(
+        common,
+        rank_start=filtered["rank_start"],
+        rank_stop=filtered["rank_stop"],
+        densities=args.density,
+        frame_chunk=args.frame_chunk,
+        dmas_frame_chunk=args.dmas_frame_chunk,
+        grid_shape=" x ".join(map(str, shape)) if shape else f"{args.grid} lateral",
     )
+    report = build_report(suites, description, report["targets"])
+    render(Console(), report)
     save_report(report, args.output)
     return report
 

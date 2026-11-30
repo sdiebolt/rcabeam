@@ -1,7 +1,6 @@
 """The default benchmark includes every method and reports comparable full runs."""
 
 import importlib
-import io
 import sys
 from collections import Counter
 from contextlib import nullcontext
@@ -10,7 +9,6 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from rich.console import Console
 
 
 @pytest.fixture
@@ -48,16 +46,6 @@ def test_all_methods_best_trial_pairing_and_skipped_fpm(benchmark, monkeypatch):
     monkeypatch.setattr(benchmark, "_two_stage_power", lambda *args: run(method="two_stage", timings=args[-1]))
     clock = iter(value for elapsed in (0.03, 0.01, 0.02) for _ in benchmark.METHODS for value in (0, elapsed))
     monkeypatch.setattr(benchmark, "perf_counter", lambda: next(clock))
-    results = []
-    render = benchmark._render
-
-    def report(timings, error, repeat):
-        results.append(timings)
-        render(timings, error, repeat)
-
-    monkeypatch.setattr(benchmark, "_render", report)
-    output = io.StringIO()
-    monkeypatch.setattr(benchmark, "console", Console(file=output, width=100, color_system=None))
     summary = benchmark.main()
     assert summary["best_trials"]["opw"] == {"total_ms": 10, "upload_ms": 2}
     assert len(summary["trials"]["opw"]) == 3
@@ -65,13 +53,11 @@ def test_all_methods_best_trial_pairing_and_skipped_fpm(benchmark, monkeypatch):
     assert set(calls) == {"opw", "two_stage", "xdoppler", "rc_fmas", "st_sw", "dmas"}
     assert all(count == 4 for count in calls.values())  # One warm-up, three timed trials.
     for method in calls:
-        assert results[0][method] == benchmark.Timing(10, 2)  # Upload belongs to the fastest trial.
-    text = output.getvalue()
-    assert all(name in text for name in benchmark.METHODS.values())
-    assert "skipped" in text and "Install the matrix extra" in text
-    assert "power RMS error 0.0%" in text
-    assert "best of 3 warmed trials" in text
-    assert "{" not in text
+        assert summary["best_trials"][method] == {
+            "total_ms": 10,
+            "upload_ms": 2,
+        }  # Upload belongs to the fastest trial.
+    assert summary["two_stage_pd_relative_l2"] == 0.0
 
 
 @pytest.mark.parametrize("volume", [np.zeros((2, 2)), np.full((2, 2, 2), np.nan)])
@@ -133,7 +119,5 @@ def test_real_gpu_all_method_smoke(benchmark, monkeypatch):
     monkeypatch.setattr(benchmark, "ensemble_scene", lambda *args: scene(3, 4, 2, 3))
     monkeypatch.setattr(benchmark, "monitor_gpu", lambda bus: nullcontext())
     monkeypatch.setattr(benchmark, "_matrix_reference", lambda *args: None)
-    output = io.StringIO()
-    monkeypatch.setattr(benchmark, "console", Console(file=output, width=100, color_system=None))
-    benchmark.main()
-    assert all(name in output.getvalue() for name in benchmark.METHODS.values())
+    report = benchmark.main()
+    assert set(report["trials"]) == set(benchmark.METHODS)

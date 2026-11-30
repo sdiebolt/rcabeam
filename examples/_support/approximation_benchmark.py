@@ -38,6 +38,7 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
         raise ValueError(f"Unknown filtered method family {family}")
     bus = cp.cuda.Device().pci_bus_id
     warm, trials = {}, {name: [] for name in methods}
+    stages = {name: {"upload_ms": [], "filter_ms": []} for name in methods}
     rng = Random(42)
     for trial in range(repeat + 1):
         order = list(methods)
@@ -48,9 +49,13 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
                 cp.cuda.Stream.null.synchronize()
                 begin = perf_counter()
                 inputs = tuple(map(cp.asarray, raw))
+                cp.cuda.Stream.null.synchronize()
+                uploaded = perf_counter()
                 filtered = svd_clutter_filter(
                     inputs, method="svd", precision="complex64", rank_start=rank_start, rank_stop=rank_stop
                 )
+                cp.cuda.Stream.null.synchronize()
+                filtered_at = perf_counter()
                 maps = methods[name](filtered)
                 del inputs, filtered
                 elapsed = (perf_counter() - begin) * 1000
@@ -62,19 +67,20 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
                 for value, expected in zip(maps, warm[name], strict=True):
                     np.testing.assert_allclose(value, expected, rtol=0.002, atol=0.002)
                 trials[name].append(elapsed)
+                stages[name]["upload_ms"].append((uploaded - begin) * 1000)
+                stages[name]["filter_ms"].append((filtered_at - uploaded) * 1000)
     labels = ("weighted_power", "weights") if family == "st-sw" else ("response",)
     results = {}
     for name, times in trials.items():
         if family == "xdoppler-rc-fmas":
-            results[name] = dict(median_ms=median(times), trials_ms=times)
-            print(f"Filtered {name}: {median(times):.1f} ms")
+            results[name] = dict(median_ms=median(times), trials_ms=times, stages_ms=stages[name])
             continue
         errors = {}
         for label, value, ref in zip(labels, warm[name], warm["conventional"], strict=True):
             reference = ref.astype(np.float64)
             norm = np.linalg.norm(reference)
             errors[label] = float(np.linalg.norm(value - reference) / norm) if norm else None
-        metrics = dict(median_ms=median(times), trials_ms=times, relative_l2=errors)
+        metrics = dict(median_ms=median(times), trials_ms=times, stages_ms=stages[name], relative_l2=errors)
         if family == "st-sw":
             reference_power, reference_weights = warm["conventional"]
             weights = warm[name][1]
@@ -92,7 +98,6 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
                 peaks.append(float(warm[name][0][region].max() / peak) if peak else None)
             metrics["target_peak_ratios"] = peaks
         results[name] = metrics
-        print(f"{family} {name}: {median(times):.1f} ms, relative L2 {errors}")
     report = dict(
         filter="svd64", methods=results, channel_shape=list(raw[0].shape), rank_start=rank_start, rank_stop=rank_stop
     )
