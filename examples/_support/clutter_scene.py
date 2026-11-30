@@ -12,6 +12,7 @@ import numpy as np
 
 from rcabeam.sim import RCAGeometry, simulate_point
 
+from . import probe
 from .scene import TARGETS, acquisition_geometry
 
 Component = Literal["mixture", "tissue", "blood", "noise"]
@@ -65,7 +66,7 @@ class ClutterScene:
         return result[0], result[1]
 
 
-def clutter_scene(grid_size=80, elements=80, angle_count=16, frames=200, *, seed=42):
+def clutter_scene(grid_size=80, elements=80, angle_count=16, frames=200, *, seed=42, sampling_mode=probe.DEFAULT_MODE):
     """Build a nonorthogonal tissue/blood ensemble on the standard RCA geometry.
 
     Tissue has heterogeneous 1--5 Hz phase/amplitude modulation. Blood uses
@@ -78,7 +79,7 @@ def clutter_scene(grid_size=80, elements=80, angle_count=16, frames=200, *, seed
         raise ValueError("Positive integer dimensions and at least two frames are required")
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or seed < 0:
         raise ValueError("Seed must be a nonnegative integer")
-    angles, grid, geom = acquisition_geometry(grid_size, elements, angle_count)
+    angles, grid, geom = acquisition_geometry(grid_size, elements, angle_count, sampling_mode)
     rng = np.random.default_rng(seed)
     tissue_count = 16
     tissue_points = rng.uniform([-3.5e-3, 4.8e-3, -3.5e-3], [3.5e-3, 11.5e-3, 3.5e-3], (tissue_count, 3))
@@ -100,7 +101,18 @@ def clutter_scene(grid_size=80, elements=80, angle_count=16, frames=200, *, seed
     temporal = np.asarray(np.concatenate((tissue, blood)), dtype=np.complex64)
     spatial = tuple(
         np.stack(
-            [simulate_point(geom, angles, tuple(p), 368, 2e-6, config, bandwidth_hz=15e6) for p in points],
+            [
+                simulate_point(
+                    geom,
+                    angles,
+                    tuple(p),
+                    probe.sample_count(sampling_mode),
+                    probe.T_START_S,
+                    config,
+                    bandwidth_hz=probe.BANDWIDTH_HZ,
+                )
+                for p in points
+            ],
             axis=-1,
         )
         for config in ("RC", "CR")

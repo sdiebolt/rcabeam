@@ -23,7 +23,7 @@ def test_components_reproduce_mixture_and_temporal_structure(clutter):
     tissue, blood, noise = [scene.channels(name) for name in ("tissue", "blood", "noise")]
     for config in range(2):
         actual = mixture[config]
-        assert actual.shape == (368, 4, 3, 32)
+        assert actual.shape == (importlib.import_module("_support.probe").sample_count(), 4, 3, 32)
         assert actual.dtype == np.complex64 and actual.flags.c_contiguous
         np.testing.assert_array_equal(actual, scene.channels()[config])
         np.testing.assert_allclose(actual, tissue[config] + blood[config] + noise[config], rtol=2e-5, atol=2e-5)
@@ -41,6 +41,7 @@ def test_components_reproduce_mixture_and_temporal_structure(clutter):
 
 
 def test_shared_rc_cr_model_and_independent_numpy_das(clutter):
+    probe = importlib.import_module("_support.probe")
     scene = clutter.clutter_scene(3, 3, 2, 8)
     raw = scene.channels("blood")
     axes = tuple(np.array([v]) for v in clutter.TARGETS[0][0])
@@ -48,7 +49,13 @@ def test_shared_rc_cr_model_and_independent_numpy_das(clutter):
         label = ("RC", "CR")[config]
         target = scene.tissue_count
         independent = simulate_point(
-            scene.geom, scene.angles, tuple(scene.points[target]), 368, 2e-6, label, bandwidth_hz=15e6
+            scene.geom,
+            scene.angles,
+            tuple(scene.points[target]),
+            probe.sample_count(),
+            probe.T_START_S,
+            label,
+            bandwidth_hz=probe.BANDWIDTH_HZ,
         )
         np.testing.assert_array_equal(spatial[..., target], independent)
         for frame in (0, 3, 7):

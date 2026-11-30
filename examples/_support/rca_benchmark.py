@@ -13,6 +13,7 @@ from rich.console import Console
 from rcabeam import ensemble_pd_from_channels
 from rcabeam.sim import delay_rca_channels
 
+from . import probe
 from .gpu_monitor import monitor_gpu
 from .scene import METHODS, TARGETS, ensemble_scene
 from .scene import check_volume as _check_volume
@@ -30,7 +31,7 @@ class Timing:
     upload_ms: float
 
 
-def _check_opw(raw, angles, grid, geom, power):
+def _check_opw(raw, angles, grid, geom, power, interpolation="linear"):
     """Check targets and boundary voxels against independent NumPy channel DAS."""
     points = [
         tuple(int(np.argmin(abs(axis - coord))) for axis, coord in zip(grid, point, strict=True))
@@ -39,7 +40,9 @@ def _check_opw(raw, angles, grid, geom, power):
     for point in points:
         x, z, y = (np.array([axis[i]]) for axis, i in zip(grid, point, strict=True))
         iq = sum(
-            delay_rca_channels(data[..., 0], angles, 2e-6, (x, z, y), geom, config, use_cuda=False).sum()
+            delay_rca_channels(
+                data[..., 0], angles, 2e-6, (x, z, y), geom, config, use_cuda=False, interpolation=interpolation
+            ).sum()
             for data, config in zip(raw, ("RC", "CR"), strict=True)
         )
         np.testing.assert_allclose(power[point], abs(iq) ** 2, rtol=0.004, atol=0.004)
@@ -70,13 +73,22 @@ def _matrix_reference(grid, geom, frames, nsamp, bus, repeat=REPEAT):
             f0=geom.f_demod,
             c=geom.c,
             repeat=repeat,
-            bandwidth_hz=15e6,
+            bandwidth_hz=probe.BANDWIDTH_HZ,
         )
     _check_volume(volume, (94, len(grid[1]), 94))
     return Timing(elapsed * 1e3, upload * 1e3)
 
 
-def main(*, grid=80, elements=80, angles=16, frames=200, repeat=REPEAT):
+def main(
+    *,
+    grid=80,
+    elements=80,
+    angles=16,
+    frames=200,
+    repeat=REPEAT,
+    interpolation="linear",
+    sampling_mode=probe.DEFAULT_MODE,
+):
     """Run every method; retain the historical paired best-of timing summary."""
     if min(grid, elements, angles, repeat) < 1 or frames < 2:
         raise ValueError("Positive dimensions/repeats and at least two frames required")
@@ -84,7 +96,7 @@ def main(*, grid=80, elements=80, angles=16, frames=200, repeat=REPEAT):
 
     bus = cp.cuda.Device().pci_bus_id
     with console.status("Simulating shared acquisition…"):
-        raw, steering, axes, geom = ensemble_scene(grid, elements, angles, frames)
+        raw, steering, axes, geom = ensemble_scene(grid, elements, angles, frames, sampling_mode)
     shape = tuple(len(axis) for axis in axes)
     references = {}
     timings = {}
@@ -93,7 +105,9 @@ def main(*, grid=80, elements=80, angles=16, frames=200, repeat=REPEAT):
     def run(method, metrics):
         if method == "two_stage":
             return _two_stage_power(raw, steering, axes, geom, metrics)
-        return ensemble_pd_from_channels(raw[0], raw[1], steering, 2e-6, axes, geom, method=method, timings=metrics)
+        return ensemble_pd_from_channels(
+            raw[0], raw[1], steering, 2e-6, axes, geom, method=method, timings=metrics, interpolation=interpolation
+        )
 
     with console.status("Warming up…") as status:
         for method, name in METHODS.items():
@@ -102,7 +116,7 @@ def main(*, grid=80, elements=80, angles=16, frames=200, repeat=REPEAT):
                 references[method] = run(method, {})
             _check_volume(references[method], shape)
             cp.get_default_memory_pool().free_all_blocks()
-        _check_opw(raw, steering, axes, geom, references["opw"])
+        _check_opw(raw, steering, axes, geom, references["opw"], interpolation)
         norm = np.linalg.norm(references["opw"].astype(np.float64))
         if norm == 0:
             raise ValueError("The OPW reference is empty")
@@ -137,6 +151,8 @@ def main(*, grid=80, elements=80, angles=16, frames=200, repeat=REPEAT):
     cp.get_default_memory_pool().free_all_blocks()
     return {
         "stage": "unfiltered_reconstruction",
+        "interpolation": interpolation,
+        "sampling_mode": sampling_mode,
         "shape": list(shape),
         "channel_shape": list(raw[0].shape),
         "pci_bus_id": bus,

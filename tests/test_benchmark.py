@@ -37,7 +37,7 @@ def test_all_methods_best_trial_pairing_and_skipped_fpm(benchmark, monkeypatch):
         ),
     )
 
-    def run(*args, method, timings):
+    def run(*args, method, timings, interpolation="linear"):
         calls[method] += 1
         timings["raw_upload_seconds"] = [0, 0.003, 0.002, 0.001][calls[method] - 1]
         return np.ones((2, 2, 2), np.float32)

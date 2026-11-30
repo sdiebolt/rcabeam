@@ -4,6 +4,7 @@ import importlib
 import math
 from pathlib import Path
 
+from _support import probe
 from _support.benchmark_cli import save_report, workload, workload_parser
 from _support.report import build_report, compare, load, render
 from rich.console import Console
@@ -19,6 +20,18 @@ def main(argv=None):
     )
     parser.add_argument("--frame-chunk", type=int, default=32, help="Two-stage pipeline chunk; default: 32")
     parser.add_argument(
+        "--interpolation",
+        choices=("nearest", "linear", "cubic"),
+        default="linear",
+        help="Fast-time interpolation of the unfiltered methods and filtered XDoppler, RC-FMAS, St-SW and DMAS",
+    )
+    parser.add_argument(
+        "--sampling-mode",
+        choices=tuple(probe.SAMPLING_MODES),
+        default=probe.DEFAULT_MODE,
+        help="Verasonics IQ sampling mode of the RC15gV probe: BS100BW is 15 MS/s, NS200BW is 30 MS/s",
+    )
+    parser.add_argument(
         "--compare",
         nargs=2,
         type=Path,
@@ -28,13 +41,14 @@ def main(argv=None):
     parser.add_argument("--dmas-frame-chunk", type=int, default=128, help="Frames per hybrid DMAS batch (default: 128)")
     args = parser.parse_args(argv)
     if args.compare:
-        before, after = (load(path) for path in args.compare)
         try:
+            before, after = (load(path) for path in args.compare)
             compare(Console(), before, after, labels=tuple(path.name for path in args.compare))
-        except ValueError as error:
+        except (OSError, ValueError) as error:  # ValueError includes malformed JSON.
             parser.error(str(error))
         return None
     common, filtered = workload(parser, args)
+    common, filtered = (dict(d, sampling_mode=args.sampling_mode) for d in (common, filtered))
     if args.angles < 2:
         parser.error("St-SW requires at least two angles")
     if min(args.frame_chunk, args.dmas_frame_chunk) < 1:
@@ -48,13 +62,13 @@ def main(argv=None):
     }
     for suite in SUITES:
         if suite == "reconstruction":
-            result = importlib.import_module("_support.rca_benchmark").main(**common)
+            result = importlib.import_module("_support.rca_benchmark").main(**common, interpolation=args.interpolation)
         elif suite == "pipeline":
             result = importlib.import_module("_support.two_stage_clutter").run(
                 **filtered, density=args.density, frame_chunk=args.frame_chunk
             )
         else:
-            options = dict(family=suite, **filtered)
+            options = dict(family=suite, **filtered, interpolation=args.interpolation)
             if suite == "dmas":
                 options["frame_chunk"] = args.dmas_frame_chunk
             result = importlib.import_module("_support.approximation_benchmark").run(**options)
@@ -65,6 +79,7 @@ def main(argv=None):
         common,
         rank_start=filtered["rank_start"],
         rank_stop=filtered["rank_stop"],
+        interpolation=args.interpolation,
         densities=args.density,
         frame_chunk=args.frame_chunk,
         dmas_frame_chunk=args.dmas_frame_chunk,

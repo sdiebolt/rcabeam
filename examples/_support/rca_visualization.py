@@ -5,6 +5,7 @@ from rich.console import Console
 
 from rcabeam.two_stage import TwoStageOpwWorkspace
 
+from . import probe
 from .approximation import hybrid_dmas as _hybrid
 from .approximation import stsw_maps as _stsw
 from .clutter_scene import clutter_scene
@@ -34,7 +35,7 @@ def _matrix_reference(grid, geom, nsamp):
         fs=geom.fs,
         f0=geom.f_demod,
         c=geom.c,
-        bandwidth_hz=15e6,
+        bandwidth_hz=probe.BANDWIDTH_HZ,
     )
     return np.abs(iq.reshape(tuple(len(axis) for axis in grid))) ** 2
 

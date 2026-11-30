@@ -393,6 +393,14 @@ def render(console: Console, report):
         f"{workload['elements']}+{workload['elements']} elements · {workload['angles']}+{workload['angles']} angles · "
         f"{workload['frames']} frames · grid {workload['grid_shape']} (x, z, y) · {workload['repeat']} timed trials per method",
     ]
+    sampling = workload.get("sampling_mode")
+    if sampling:
+        lines[2] += f" · IQ {sampling}"
+    mode = workload.get("interpolation", "linear")
+    lines.append(
+        f"interpolation: {mode}"
+        + ("" if mode == "linear" else " (not filtered OPW, two-stage OPW or hybrid DMAS, which always use linear)")
+    )
     telemetry = report.get("telemetry", {})
     if telemetry:
         lines.append(
@@ -462,7 +470,17 @@ def compare(console: Console, before, after, *, labels=("before", "after")):
         console.print(
             "[yellow]Warning:[/yellow] the reports come from different GPUs; compare ratios, not absolute times."
         )
-    if before["workload"] != after["workload"]:
+    # Comparing interpolation modes is a normal use, so it is reported rather than warned about.
+    modes = [r["workload"].get("interpolation", "linear") for r in (before, after)]
+    if modes[0] != modes[1]:
+        console.print(f"interpolation: {modes[0]} -> {modes[1]}")
+    sampling = [r["workload"].get("sampling_mode") for r in (before, after)]
+    if sampling[0] != sampling[1]:
+        console.print(f"sampling mode: {sampling[0]} -> {sampling[1]}")
+    ignore = {"interpolation", "sampling_mode"}
+    if {k: v for k, v in before["workload"].items() if k not in ignore} != {
+        k: v for k, v in after["workload"].items() if k not in ignore
+    }:
         console.print("[yellow]Warning:[/yellow] the workloads differ.")
     table = Table(title="Benchmark comparison")
     for label, justify in (

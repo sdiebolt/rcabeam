@@ -15,6 +15,7 @@ from rcabeam.gpu import OpwWorkspace
 from rcabeam.gpu_clutter import _mean_power, apply_temporal_filter, svd_reference
 from rcabeam.two_stage import TwoStageOpwWorkspace
 
+from . import probe
 from .clutter_benchmark import check_sampled_iq, sampled_grid
 from .clutter_pipeline import filtered_opw
 from .clutter_scene import clutter_scene
@@ -256,11 +257,23 @@ def compare(raw, scene, densities, *, rank_start, rank_stop, frame_chunk, repeat
     }
 
 
-def run(*, grid, elements, angles, frames, repeat, rank_start, rank_stop, density, frame_chunk):
+def run(
+    *,
+    grid,
+    elements,
+    angles,
+    frames,
+    repeat,
+    rank_start,
+    rank_stop,
+    density,
+    frame_chunk,
+    sampling_mode=probe.DEFAULT_MODE,
+):
     bus = cp.cuda.Device().pci_bus_id
     console = Console()
     with monitor_gpu(bus):
-        scene = clutter_scene(grid, elements, angles, frames)
+        scene = clutter_scene(grid, elements, angles, frames, sampling_mode=sampling_mode)
         raw = scene.channels()
     with console.status("Checking shared filtered channels, warming and comparing full pipelines..."):
         results = compare(
@@ -284,6 +297,7 @@ def run(*, grid, elements, angles, frames, repeat, rank_start, rank_stop, densit
         "seed": scene.seed,
         "densities": density,
         "frame_chunk": frame_chunk,
+        "sampling_mode": sampling_mode,
         "pci_bus_id": bus,
         "filter": "svd64",
         "precision": "complex64 direct SVD, float64 PD reduction",

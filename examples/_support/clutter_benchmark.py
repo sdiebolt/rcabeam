@@ -12,6 +12,7 @@ from rcabeam import beamform_ensemble, ensemble_pd_from_channels
 from rcabeam.ensemble import EnsembleTiming
 from rcabeam.sim import delay_rca_channels
 
+from . import probe
 from .clutter_scene import clutter_scene
 from .gpu_monitor import monitor_gpu
 from .scene import TARGETS, check_volume
@@ -195,7 +196,7 @@ def run(*, grid, elements, angles, frames, repeat, rank_start, rank_stop):
         "rank_stop": rank_stop,
         "filtered": filtered,
         "shape": [len(axis) for axis in scene.grid],
-        "channel_shape": [368, elements, angles, frames],
+        "channel_shape": [probe.sample_count(), elements, angles, frames],
         "pci_bus_id": bus,
         "noise_std_per_quadrature": scene.noise_std,
         "blood_ar1_correlation": scene.blood_correlation,

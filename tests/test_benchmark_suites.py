@@ -39,7 +39,11 @@ def runners(entry, monkeypatch):
 def test_no_arguments_run_all_suites(entry, runners):
     report = entry.main([])
     assert tuple(report["suites"]) == entry.SUITES
-    assert runners[0] == ("rca_benchmark", (), dict(grid=80, elements=80, angles=16, frames=200, repeat=3))
+    assert runners[0] == (
+        "rca_benchmark",
+        (),
+        dict(grid=80, elements=80, angles=16, frames=200, repeat=3, interpolation="linear", sampling_mode="BS100BW"),
+    )
     assert all(kw["rank_start"] == 40 and kw["rank_stop"] == 200 for _, _, kw in runners[1:])
     assert runners[-1][2]["frame_chunk"] == 128
 
@@ -78,14 +82,14 @@ def test_all_routes_shared_settings_and_writes_one_report(entry, runners, tmp_pa
             str(path),
         ]
     )
-    common = dict(grid=3, elements=4, angles=2, frames=7, repeat=1)
+    common = dict(grid=3, elements=4, angles=2, frames=7, repeat=1, sampling_mode="BS100BW")
     filtered = dict(**common, rank_start=2, rank_stop=6)
     assert runners == [
-        ("rca_benchmark", (), common),
+        ("rca_benchmark", (), dict(common, interpolation="linear")),
         ("two_stage_clutter", (), dict(**filtered, density=[8, 16], frame_chunk=3)),
-        ("approximation_benchmark", (), dict(**filtered, family="xdoppler-rc-fmas")),
-        ("approximation_benchmark", (), dict(**filtered, family="st-sw")),
-        ("approximation_benchmark", (), dict(**filtered, family="dmas", frame_chunk=128)),
+        ("approximation_benchmark", (), dict(**filtered, family="xdoppler-rc-fmas", interpolation="linear")),
+        ("approximation_benchmark", (), dict(**filtered, family="st-sw", interpolation="linear")),
+        ("approximation_benchmark", (), dict(**filtered, family="dmas", frame_chunk=128, interpolation="linear")),
     ]
     assert json.loads(path.read_text()) == report
     assert report["targets"]["complete_pipeline_ms"] == report["targets"]["reconstruction_only_ms"] == 400
@@ -189,7 +193,7 @@ def test_real_gpu_all_suites(entry, monkeypatch, tmp_path):
     assert json.loads(path.read_text()) == report
     assert set(report["suites"]) == set(entry.SUITES)
     reconstructed = report["suites"]["reconstruction"]
-    assert reconstructed["channel_shape"] == [368, 4, 2, 7]
+    assert reconstructed["channel_shape"] == [276, 4, 2, 7]
     assert all(len(trials) == 1 for trials in reconstructed["trials"].values())
     assert all(suite["filter"] == "svd64" for name, suite in report["suites"].items() if name != "reconstruction")
     comparison = importlib.import_module("benchmark_clutter").main(

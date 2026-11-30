@@ -57,12 +57,13 @@ def test_entrypoint_help_and_invalid_selection(examples, monkeypatch, capsys, na
 
 
 def test_shared_scene_preserves_samples_and_phase(examples):
+    from _support import probe
     from _support.scene import ensemble_scene, simulate_channels
 
     raw, angles, grid, geom = ensemble_scene(3, 4, 2, 3)
-    channels = simulate_channels(geom, angles, 368, 2e-6, 15e6)
+    channels = simulate_channels(geom, angles, probe.sample_count(), probe.T_START_S, probe.BANDWIDTH_HZ)
     for data, base in zip(raw, channels, strict=True):
-        assert data.shape == (368, 4, 2, 3)
+        assert data.shape == (probe.sample_count(), 4, 2, 3)
         np.testing.assert_array_equal(data[..., 0], base)
         np.testing.assert_allclose(data[..., 1], base * np.complex64(np.exp(2j * np.pi / 3)))
     assert tuple(len(v) for v in grid) == (3, 157, 3)
@@ -119,4 +120,10 @@ def test_visualization_invalid_configuration(examples, args):
 
 def test_example_scripts():
     root = Path(__file__).resolve().parents[1] / "examples"
-    assert {p.name for p in root.glob("*.py")} == {"benchmark_clutter.py", "benchmark.py", "visualize.py", "storage_estimate.py"}
+    assert {p.name for p in root.glob("*.py")} == {
+        "benchmark_clutter.py",
+        "benchmark_interpolation.py",
+        "benchmark.py",
+        "visualize.py",
+        "storage_estimate.py",
+    }

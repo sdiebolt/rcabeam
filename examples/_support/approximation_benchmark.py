@@ -9,29 +9,43 @@ import numpy as np
 
 from rcabeam.gpu_clutter import svd_clutter_filter
 
+from . import probe
 from .approximation import hybrid_dmas, stsw_maps
 from .clutter_scene import clutter_scene
 from .gpu_monitor import monitor_gpu
 from .scene import TARGETS, native_maps
 
 
-def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop, frame_chunk=32):
-    scene = clutter_scene(grid, elements, angles, frames)
+def run(
+    *,
+    family,
+    grid,
+    elements,
+    angles,
+    frames,
+    repeat,
+    rank_start,
+    rank_stop,
+    frame_chunk=32,
+    interpolation="linear",
+    sampling_mode=probe.DEFAULT_MODE,
+):
+    scene = clutter_scene(grid, elements, angles, frames, sampling_mode=sampling_mode)
     raw = scene.channels()
     axes, geom, steering = scene.grid, scene.geom, scene.angles
     if family == "st-sw":
         methods = {
-            name: lambda data, n=n: stsw_maps(data, steering, axes, geom, n)
+            name: lambda data, n=n: stsw_maps(data, steering, axes, geom, n, interpolation)
             for n, name in enumerate(("conventional", "one_plane", "two_planes"))
         }
     elif family == "dmas":
         methods = {
-            "conventional": lambda data: (native_maps(data, axes, geom, steering, "dmas")[0],),
+            "conventional": lambda data: (native_maps(data, axes, geom, steering, "dmas", interpolation)[0],),
             "hybrid": lambda data: (hybrid_dmas(data, steering, axes, geom, frame_chunk=frame_chunk),),
         }
     elif family == "xdoppler-rc-fmas":
         methods = {
-            name: lambda data, m=name: (native_maps(data, axes, geom, steering, m)[0],)
+            name: lambda data, m=name: (native_maps(data, axes, geom, steering, m, interpolation)[0],)
             for name in ("xdoppler", "rc_fmas")
         }
     else:
@@ -99,7 +113,13 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
             metrics["target_peak_ratios"] = peaks
         results[name] = metrics
     report = dict(
-        filter="svd64", methods=results, channel_shape=list(raw[0].shape), rank_start=rank_start, rank_stop=rank_stop
+        interpolation=interpolation,
+        sampling_mode=sampling_mode,
+        filter="svd64",
+        methods=results,
+        channel_shape=list(raw[0].shape),
+        rank_start=rank_start,
+        rank_stop=rank_stop,
     )
     if family == "dmas":
         report["frame_chunk"] = frame_chunk

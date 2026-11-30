@@ -6,11 +6,11 @@ from rcabeam.two_stage import TwoStageStswWorkspace
 from .scene import native_maps
 
 
-def stsw_maps(raw, angles, grid, geom, planes):
+def stsw_maps(raw, angles, grid, geom, planes, interpolation="linear"):
     import cupy as cp
 
     if planes == 0:
-        return native_maps(raw, grid, geom, angles, "st_sw")
+        return native_maps(raw, grid, geom, angles, "st_sw", interpolation)
     ws = TwoStageStswWorkspace(raw[0].shape, angles, 2e-6, grid, geom, n_planes=planes)
     weight, power = ws.reconstruct(*raw)
     return cp.asnumpy(power), cp.asnumpy(weight)
