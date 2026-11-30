@@ -9,6 +9,10 @@ description = "Experimental row-column-array ultrasound beamforming kernels"
 readme = "README.md"
 license = "BSD-3-Clause"
 license-files = ["LICENSE"]
+authors = [
+    { name = "Samuel Le Meur-Diebolt" },
+    { name = "Henri Leroy" },
+]
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=2.0",

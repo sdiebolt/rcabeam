@@ -5,7 +5,12 @@ message: "If you use rcabeam in your research, please cite the archived version 
 authors:
   - given-names: Samuel
     family-names: Le Meur-Diebolt
+    affiliation: "UCL Institute of Ophthalmology, University College London"
     orcid: "https://orcid.org/0000-0002-9788-7263"
+  - given-names: Henri
+    family-names: Leroy
+    affiliation: "Department of Electrical Engineering, École Polytechnique Fédérale de Lausanne"
+    orcid: "https://orcid.org/0009-0009-7215-6796"
 repository-code: "https://github.com/sdiebolt/rcabeam"
 abstract: >-
   Experimental row-column-array ultrasound beamforming software with Python
