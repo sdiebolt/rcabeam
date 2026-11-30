@@ -1,7 +1,6 @@
-"""The three example entry points route lazily and keep GPU trials guarded."""
+"""The three example entry points route lazily and keep GPU trials monitored."""
 
 import importlib
-import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,48 +76,45 @@ def test_shared_scene_preserves_samples_and_phase(examples):
     assert tuple(len(v) for v in grid) == (3, 157, 3)
 
 
-def test_gpu_monitor_detects_overlap_and_monitor_failure(examples, monkeypatch):
+def test_gpu_monitor_allows_other_apps_and_detects_monitor_failure(examples, monkeypatch):
     from _support import gpu_monitor as monitor
 
-    monkeypatch.setattr(monitor, "compute_workers", lambda bus: set())
-    own = os.getpid()
-    foreign = own + 10000
-    assert monitor._worker_pids(
-        f"{own}, python\n987, /usr/lib/slack/slack --type=gpu-process\n{foreign}, python\n"
-    ) == {foreign}
-    state = {"overlap": True, "failure": False}
+    state = {"failure": False, "terminated": False}
+
+    def reject_worker_query(*args, **kwargs):
+        pytest.fail("Other GPU applications must not be queried or rejected")
+
+    monkeypatch.setattr(monitor.subprocess, "check_output", reject_worker_query)
 
     class Process:
         def __init__(self, command, stdout, **kwargs):
-            if any("query-compute-apps" in arg for arg in command):
-                stdout.write(f"{foreign}, python\n".encode() if state["overlap"] else b"")
-            else:
-                stdout.write(b"1800, 70, 60, 100\n")
+            assert not any("query-compute-apps" in arg for arg in command)
+            stdout.write(b"1800, 70, 60, 100\n")
             stdout.flush()
 
         def poll(self):
             return 1 if state["failure"] else None
 
         def terminate(self):
-            pass
+            state["terminated"] = True
 
         def communicate(self):
             return b"", b"query failed" if state["failure"] else b""
 
     monkeypatch.setattr(monitor.subprocess, "Popen", Process)
-    with pytest.raises(monitor.GPUWorkerOverlap), monitor.monitor_gpu("bus"):
-        pass
-    state["overlap"] = False
     with monitor.monitor_gpu("bus") as samples:
         pass
     assert samples == [[1800, 70, 60, 100]]
+    assert state["terminated"]
+
+    state["terminated"] = False
+    with pytest.raises(ValueError, match="trial failed"), monitor.monitor_gpu("bus"):
+        raise ValueError("trial failed")
+    assert state["terminated"]
+
     state["failure"] = True
-    with pytest.raises(RuntimeError, match="monitor errors") as error, monitor.monitor_gpu("bus"):
+    with pytest.raises(RuntimeError, match="monitor errors"), monitor.monitor_gpu("bus"):
         pass
-    assert not isinstance(error.value, monitor.GPUWorkerOverlap)
-    monkeypatch.setattr(monitor, "compute_workers", lambda bus: {foreign})
-    with pytest.raises(monitor.GPUWorkerOverlap, match="occupied"), monitor.monitor_gpu("bus"):
-        pytest.fail("An occupied GPU must be rejected before running the trial")
 
 
 @pytest.mark.parametrize(
