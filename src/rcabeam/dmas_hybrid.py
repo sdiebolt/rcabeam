@@ -1,5 +1,10 @@
-"""Half-sample delay tables and axial splines for hybrid DMAS."""
+"""Hybrid DMAS-CCF-ACF: half-sample delay tables with axial cubic splines.
 
+Approximates conventional DMAS-CCF-ACF. Experimental: quality on acquired data
+has not been validated.
+"""
+
+from operator import index
 from pathlib import Path
 
 import cupy as cp
@@ -8,19 +13,19 @@ import numpy as np
 from rcabeam import two_stage
 
 
-def cuda_module():
+def _cuda_module():
     return cp.RawModule(
         code=Path(two_stage.__file__).with_suffix(".cu").read_text()
         + "\n"
-        + Path(__file__).with_name("dmas_delay.cu").read_text()
+        + Path(__file__).with_name("dmas_hybrid.cu").read_text()
     )
 
 
-def pack(raw):
+def _pack(raw):
     return [cp.ascontiguousarray(cp.asarray(channel).transpose(1, 2, 0, 3)) for channel in raw]
 
 
-def delay_table(kernel, packed, coefficients, first, depth, knots, step, inner):
+def _delay_table(kernel, packed, coefficients, first, depth, knots, step, inner):
     nc, na, ns, nt = packed.shape
     lateral = coefficients[0].shape[1]
     entries = depth * lateral * inner * knots
@@ -33,9 +38,9 @@ def delay_table(kernel, packed, coefficients, first, depth, knots, step, inner):
     return buf
 
 
-def plane_geometry(shape, grid, geom, angles):
+def _plane_geometry(shape, grid, geom, angles, t_start):
     (_, a, starts, axes, elements, layouts, slopes, knots, _) = two_stage._plan(
-        shape, angles, 2e-6, grid, geom, 4, 1, True
+        shape, angles, t_start, grid, geom, 4, 1, True
     )
     x, z, y = axes
 
@@ -58,13 +63,14 @@ def plane_geometry(shape, grid, geom, angles):
     return plan, len(knots)
 
 
-def prepare_hybrid(shape, grid, geom, angles, step, slab, mod, cubic=False):
+def _prepare(shape, grid, geom, angles, t_start, step, slab, mod, cubic=False):
     """Precompute geometry shared by successive ensembles on this acquisition grid."""
     x, z, y = grid
     if np.any(np.diff(z) < 0):
         raise ValueError("Hybrid depth slabs require a nondecreasing depth axis")
     ns, nc, na, _ = shape
-    plan, nk = plane_geometry(shape, grid, geom, angles)
+    starts = np.broadcast_to(np.asarray(t_start, dtype=np.float64), (na,))
+    plan, nk = _plane_geometry(shape, grid, geom, angles, t_start)
     channel, angle_plane, spline, finish = (
         mod.get_function(k) for k in ("channel_table", "angle_plane", "spline", "finish_hybrid")
     )
@@ -95,7 +101,7 @@ def prepare_hybrid(shape, grid, geom, angles, step, slab, mod, cubic=False):
         slab_sizes.append(cp.asnumpy(delta.max(axis=(1, 2))).clip(0, None))
         za = z[anchor_id[::slab], None, None]
         steer = (za * np.cos(angles) + u[:, None] * np.sin(angles)) / geom.c
-        sample = (steer + za / geom.c - 2e-6) * geom.fs + (z[::slab, None, None] - za) * (2 * geom.fs / geom.c)
+        sample = (steer + za / geom.c - starts) * geom.fs + (z[::slab, None, None] - za) * (2 * geom.fs / geom.c)
         phase = steer * (2 * np.pi * geom.f_demod)
         tx = np.stack((sample, np.cos(phase), np.sin(phase), np.zeros_like(sample)), axis=-1)
         anchors.append(cp.asarray(tx, dtype=cp.float32))
@@ -106,7 +112,7 @@ def prepare_hybrid(shape, grid, geom, angles, step, slab, mod, cubic=False):
 
     def reconstruct(raw):
         nt = raw[0].shape[-1]
-        packed = pack(raw)
+        packed = _pack(raw)
         planes = []
         seconds = []
         for config, v in enumerate((x, y)):
@@ -131,7 +137,7 @@ def prepare_hybrid(shape, grid, geom, angles, step, slab, mod, cubic=False):
             nq = counts[first // slab]
             channels = []
             for data, tx in zip(packed, anchors, strict=True):
-                channels.append(delay_table(channel, data, (tx,), first // slab, 1, nq, step, nc))
+                channels.append(_delay_table(channel, data, (tx,), first // slab, 1, nq, step, nc))
             finish(
                 (depth * len(x) * len(y), (nt + 127) // 128),
                 (128,),
@@ -152,3 +158,69 @@ def prepare_hybrid(shape, grid, geom, angles, step, slab, mod, cubic=False):
         return out
 
     return reconstruct
+
+
+class HybridDmasWorkspace:
+    """Approximate DMAS-CCF-ACF response from GPU channel data.
+
+    Geometry-dependent tables are built once for a fixed acquisition and grid.
+    Frames are processed in chunks that bound the delay-table memory; the
+    output is the frame-mean of the real DMAS-CCF-ACF response, like
+    ``ensemble_pd_from_channels(method="dmas")``.
+
+    Parameters
+    ----------
+    channel_shape : tuple of int
+        `(samples, channels, angles, frames)` of the RC and CR inputs.
+    angles : array_like
+        Shared RC/CR steering angles in radians.
+    t_start : float or array_like
+        Scalar or per-angle first sample time in seconds.
+    grid : tuple of array_like
+        Coordinate vectors `(x, z, y)` in meters; depth must be nondecreasing.
+    geom : RCAGeometry
+        Geometry and demodulation parameters.
+    frame_chunk : int, default: 128
+        Frames reconstructed per batch.
+
+    Raises
+    ------
+    ValueError
+        If `frame_chunk` is not positive or depth is decreasing.
+    """
+
+    # Half-sample delay-table step and depth-slab size, fixed by the method.
+    _STEP = 0.5
+    _SLAB = 16
+
+    def __init__(self, channel_shape, angles, t_start, grid, geom, *, frame_chunk=128):
+        if index(frame_chunk) < 1:
+            raise ValueError("DMAS frame chunk must be positive")
+        self._shape = tuple(channel_shape)
+        self._chunk = int(frame_chunk)
+        self._grid_shape = tuple(len(axis) for axis in grid)
+        self._reconstruct = _prepare(
+            self._shape, grid, geom, np.asarray(angles), t_start, self._STEP, self._SLAB, _cuda_module(), cubic=True
+        )
+
+    def reconstruct(self, rc, cr):
+        """Return the frame-mean response as a CuPy `(nx, nz, ny)` float32 array.
+
+        Parameters
+        ----------
+        rc, cr : cupy.ndarray
+            Complex64 channel ensembles with the workspace's `channel_shape`.
+
+        Raises
+        ------
+        ValueError
+            If an input shape differs from `channel_shape`.
+        """
+        if rc.shape != self._shape or cr.shape != self._shape:
+            raise ValueError("RC and CR must match the workspace channel shape")
+        frames = self._shape[-1]
+        total = cp.zeros(self._grid_shape, cp.float64)
+        for start in range(0, frames, self._chunk):
+            block = (rc[..., start : start + self._chunk], cr[..., start : start + self._chunk])
+            total += block[0].shape[-1] * self._reconstruct(block)
+        return (total / frames).astype(cp.float32)
