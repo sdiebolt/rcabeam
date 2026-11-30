@@ -83,7 +83,73 @@ __device__ float4 parameters(const float4 *rx, const float4 *tx,
   return make_float4(static_cast<float>(i0), w, co, s);
 }
 
-template <bool HALF = false>
+// Fast-time interpolation of the packed baseband IQ. All modes accept the same
+// samples as linear interpolation (0 <= index <= ns - 1); taps beyond either end
+// repeat the nearest valid sample.
+constexpr int INTERPOLATION_NEAREST = 0;
+constexpr int INTERPOLATION_LINEAR = 1;
+constexpr int INTERPOLATION_CUBIC = 2;
+
+template <int INTERP>
+__host__ __device__ constexpr int interpolation_taps() {
+  return INTERP == INTERPOLATION_NEAREST  ? 1
+         : INTERP == INTERPOLATION_LINEAR ? 2
+                                          : 4;
+}
+
+// Sample row read by tap `tap` for an index whose integer part is i0 and
+// fractional part is w.
+template <int INTERP>
+__device__ int tap_row(int tap, int i0, float w, int ns) {
+  if constexpr (INTERP == INTERPOLATION_NEAREST) {
+    return min(i0 + (w >= 0.5f ? 1 : 0), ns - 1);
+  } else if constexpr (INTERP == INTERPOLATION_LINEAR) {
+    return tap == 0 ? i0 : min(i0 + 1, ns - 1);
+  } else {
+    return tap == 0   ? max(i0 - 1, 0)
+           : tap == 1 ? i0
+           : tap == 2 ? min(i0 + 1, ns - 1)
+                      : min(i0 + 2, ns - 1);
+  }
+}
+
+// Catmull-Rom spline (cubic Hermite with tangents (p2 - p0) / 2) through p1
+// and p2, as used by other open-source RCA beamformers:
+// https://cubic.org/docs/hermite.htm
+__device__ float2 catmull_rom(float2 p0, float2 p1, float2 p2, float2 p3,
+                              float t) {
+  float ax = 0.5f * (3.f * (p1.x - p2.x) - p0.x + p3.x);
+  float ay = 0.5f * (3.f * (p1.y - p2.y) - p0.y + p3.y);
+  float bx = p0.x - 2.5f * p1.x + 2.f * p2.x - 0.5f * p3.x;
+  float by = p0.y - 2.5f * p1.y + 2.f * p2.y - 0.5f * p3.y;
+  float cx = 0.5f * (p2.x - p0.x), cy = 0.5f * (p2.y - p0.y);
+  return make_float2(fmaf(fmaf(fmaf(ax, t, bx), t, cx), t, p1.x),
+                     fmaf(fmaf(fmaf(ay, t, by), t, cy), t, p1.y));
+}
+
+// The same spline as a weighted sum of its four samples. The weights depend only
+// on the fractional position, so a frame batch computes them once per channel.
+struct SplineWeights {
+  float w0, w1, w2, w3;
+};
+
+__device__ SplineWeights catmull_rom_weights(float t) {
+  float t2 = t * t, t3 = t2 * t;
+  return {0.5f * (2.f * t2 - t - t3), 0.5f * (2.f - 5.f * t2 + 3.f * t3),
+          0.5f * (t + 4.f * t2 - 3.f * t3), 0.5f * (t3 - t2)};
+}
+
+// Two interleaved complex frames (re0, im0, re1, im1) at once.
+__device__ float4 weighted_sum4(SplineWeights w, float4 p0, float4 p1,
+                                float4 p2, float4 p3) {
+  return make_float4(
+      fmaf(w.w3, p3.x, fmaf(w.w2, p2.x, fmaf(w.w1, p1.x, w.w0 * p0.x))),
+      fmaf(w.w3, p3.y, fmaf(w.w2, p2.y, fmaf(w.w1, p1.y, w.w0 * p0.y))),
+      fmaf(w.w3, p3.z, fmaf(w.w2, p2.z, fmaf(w.w1, p1.z, w.w0 * p0.z))),
+      fmaf(w.w3, p3.w, fmaf(w.w2, p2.w, fmaf(w.w1, p1.w, w.w0 * p0.w))));
+}
+
+template <bool HALF = false, int INTERP = INTERPOLATION_LINEAR>
 __device__ float2 interpolate(const float2 *iq, float4 params, size_t ns,
                               size_t nc, size_t na, size_t nt, size_t ch,
                               size_t angle, size_t frame) {
@@ -91,29 +157,35 @@ __device__ float2 interpolate(const float2 *iq, float4 params, size_t ns,
   if (frame >= nt || i0 < 0 || (i0 >= ns || (i0 == ns - 1 && params.y != 0)))
     return make_float2(0, 0);
   float w = params.y, co = params.z, s = params.w;
-  size_t index =
-      ((ch * na + angle) * ns + static_cast<size_t>(i0)) * nt + frame;
-  size_t next = i0 == ns - 1 ? index : index + nt;
-  float2 a, b;
-  if constexpr (HALF) {
-    const __half2 *packed = reinterpret_cast<const __half2 *>(iq);
-    a = __half22float2(packed[index]);
-    b = __half22float2(packed[next]);
+  size_t first_row = ((ch * na + angle) * ns) * nt + frame;
+  auto load = [&](int tap) {
+    size_t index =
+        first_row + static_cast<size_t>(tap_row<INTERP>(tap, i0, w, ns)) * nt;
+    if constexpr (HALF)
+      return __half22float2(reinterpret_cast<const __half2 *>(iq)[index]);
+    else
+      return iq[index];
+  };
+  float2 value;
+  if constexpr (INTERP == INTERPOLATION_NEAREST) {
+    value = load(0);
+  } else if constexpr (INTERP == INTERPOLATION_LINEAR) {
+    float2 a = load(0), b = load(1);
+    value = make_float2(fmaf(w, b.x - a.x, a.x), fmaf(w, b.y - a.y, a.y));
   } else {
-    a = iq[index];
-    b = iq[next];
+    value = catmull_rom(load(0), load(1), load(2), load(3), w);
   }
-  float2 value = make_float2(fmaf(w, b.x - a.x, a.x), fmaf(w, b.y - a.y, a.y));
   return mul(value, make_float2(co, s));
 }
 
+template <int INTERP = INTERPOLATION_LINEAR>
 __device__ float2 sample(const float2 *iq, const float4 *rx, const float4 *tx,
                          const float *starts, size_t ns, size_t nc, size_t na,
                          size_t nt, size_t voxel, size_t ch, size_t angle,
                          size_t frame, int config, float fs) {
   float4 params =
       parameters(rx, tx, starts, nc, na, voxel, ch, angle, config, fs);
-  return interpolate(iq, params, ns, nc, na, nt, ch, angle, frame);
+  return interpolate<false, INTERP>(iq, params, ns, nc, na, nt, ch, angle, frame);
 }
 
 __global__ void pack(const float2 *source, float2 *target, size_t ns, size_t nc,
@@ -140,6 +212,7 @@ __global__ void pack_half(const float2 *source, __half2 *target, int *range_erro
   target[i] = __floats2half2_rn(value.x, value.y);
 }
 
+template <int INTERP = INTERPOLATION_LINEAR>
 __global__ void dmas_batched(const float2 *rc, const float2 *cr,
                              const float4 *rx, const float4 *tx,
                              const float *starts, float *pd, float2 *signal,
@@ -165,9 +238,9 @@ __global__ void dmas_batched(const float2 *rc, const float2 *cr,
 #pragma unroll
         for (int a = 0; a < 16; ++a)
           if (a < na) {
-            float2 ar = sample(rc, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
+            float2 ar = sample<INTERP>(rc, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
                                frame, 0, fs);
-            float2 aq = sample(cr, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
+            float2 aq = sample<INTERP>(cr, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
                                frame, 1, fs);
             sr = add(sr, ar);
             sq = add(sq, aq);
@@ -176,9 +249,9 @@ __global__ void dmas_batched(const float2 *rc, const float2 *cr,
           }
       } else {
         for (size_t a = 0; a < na; ++a) {
-          sr = add(sr, sample(rc, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
+          sr = add(sr, sample<INTERP>(rc, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
                               frame, 0, fs));
-          sq = add(sq, sample(cr, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
+          sq = add(sq, sample<INTERP>(cr, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
                               frame, 1, fs));
         }
       }
@@ -200,9 +273,9 @@ __global__ void dmas_batched(const float2 *rc, const float2 *cr,
   for (size_t a = 0; a < na && !single_pass; ++a) {
     float2 ar = make_float2(0, 0), aq = ar;
     for (size_t ch = 0; ch < nc; ++ch) {
-      ar = add(ar, sample(rc, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
+      ar = add(ar, sample<INTERP>(rc, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
                           frame, 0, fs));
-      aq = add(aq, sample(cr, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
+      aq = add(aq, sample<INTERP>(cr, rx, tx, starts, ns, nc, na, nt, voxel, ch, a,
                           frame, 1, fs));
     }
     r = add(r, ar);
@@ -233,7 +306,7 @@ __global__ void dmas_batched(const float2 *rc, const float2 *cr,
 
 constexpr int REGISTER_FRAMES = 8;
 
-template <int METHOD, bool HALF = false>
+template <int METHOD, bool HALF = false, int INTERP = INTERPOLATION_LINEAR>
 __global__ void beamform_tiled(const float2 *rc, const float2 *cr,
                                const float4 *rx, const float4 *tx,
                                const float *starts, float *pd, float2 *signal,
@@ -256,8 +329,8 @@ __global__ void beamform_tiled(const float2 *rc, const float2 *cr,
 #pragma unroll
       for (int t = 0; t < REGISTER_FRAMES; ++t) {
         size_t frame = frame0 + t * FRAME_LANES;
-        float2 vr = interpolate<HALF>(rc, pr, ns, nc, na, nt, ch, a, frame);
-        float2 vq = interpolate<HALF>(cr, pq, ns, nc, na, nt, ch, a, frame);
+        float2 vr = interpolate<HALF, INTERP>(rc, pr, ns, nc, na, nt, ch, a, frame);
+        float2 vq = interpolate<HALF, INTERP>(cr, pq, ns, nc, na, nt, ch, a, frame);
         if (METHOD == 2) {
           ar[t] = add(ar[t], vr);
           aq[t] = add(aq[t], vq);
@@ -343,7 +416,7 @@ __device__ float4 load_iq_pair(const float2 *iq, unsigned offset) {
 // sums, so they differ only in the per-angle compression (RC-FMAS) and in the
 // epilogue that combines the RC and CR accumulators.
 template <int BATCH_FRAMES, int VOXELS_PER_WARP, bool HALF = false,
-          int METHOD = 0>
+          int METHOD = 0, int INTERP = INTERPOLATION_LINEAR>
 __global__ void
 opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
                 const float4 *tx, const float *starts, float *pd,
@@ -404,19 +477,25 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
           float4 p = make_float4(index, index - i0, phase_weight.x, phase_weight.y);
           if (voxel < nv && index >= 0 && index <= ns - 1) {
             constexpr int VECTORS = THREAD_FRAMES / OPW_VECTOR_FRAMES;
-            float4 first[VECTORS], second[VECTORS];
+            constexpr int TAPS = interpolation_taps<INTERP>();
+            float4 taps[TAPS][VECTORS];
+            SplineWeights spline = {0, 0, 0, 0};
+            if constexpr (INTERP == INTERPOLATION_CUBIC)
+              spline = catmull_rom_weights(p.y);
+            unsigned first_row = (((base + channel) * na + angle) * ns) * nt;
             // Issue independent sample loads before waiting on interpolation.
 #pragma unroll
             for (int tile = 0; tile < VECTORS; ++tile) {
               unsigned frame =
                   frame0 + tile * OPW_FRAME_COLUMNS * OPW_VECTOR_FRAMES;
               if (frame + 1 < nt) {
-                unsigned offset = (((base + channel) * na + angle) * ns +
-                                   static_cast<unsigned>(i0)) *
-                                      nt +
-                                  frame;
-                first[tile] = load_iq_pair<HALF>(iq, offset);
-                second[tile] = load_iq_pair<HALF>(iq, i0 == ns - 1 ? offset : offset + nt);
+#pragma unroll
+                for (int tap = 0; tap < TAPS; ++tap) {
+                  unsigned row = static_cast<unsigned>(
+                      tap_row<INTERP>(tap, i0, p.y, static_cast<int>(ns)));
+                  taps[tap][tile] =
+                      load_iq_pair<HALF>(iq, first_row + row * nt + frame);
+                }
               }
             }
 #pragma unroll
@@ -424,12 +503,22 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
               unsigned frame =
                   frame0 + tile * OPW_FRAME_COLUMNS * OPW_VECTOR_FRAMES;
               if (frame + 1 < nt) {
-                float4 a = first[tile], b = second[tile];
                 float2 phase = make_float2(p.z, p.w);
-                float2 v0 = make_float2(fmaf(p.y, b.x - a.x, a.x),
-                                       fmaf(p.y, b.y - a.y, a.y));
-                float2 v1 = make_float2(fmaf(p.y, b.z - a.z, a.z),
-                                       fmaf(p.y, b.w - a.w, a.w));
+                float4 a = taps[0][tile], value;
+                if constexpr (INTERP == INTERPOLATION_NEAREST) {
+                  value = a;
+                } else if constexpr (INTERP == INTERPOLATION_LINEAR) {
+                  float4 b = taps[1][tile];
+                  value = make_float4(fmaf(p.y, b.x - a.x, a.x),
+                                      fmaf(p.y, b.y - a.y, a.y),
+                                      fmaf(p.y, b.z - a.z, a.z),
+                                      fmaf(p.y, b.w - a.w, a.w));
+                } else {
+                  value = weighted_sum4(spline, a, taps[1][tile], taps[2][tile],
+                                        taps[3][tile]);
+                }
+                float2 v0 = make_float2(value.x, value.y);
+                float2 v1 = make_float2(value.z, value.w);
                 if constexpr (METHOD == 2) {
                   angle_sum[tile * 2] =
                       complex_mac(phase, v0, angle_sum[tile * 2]);
@@ -500,7 +589,7 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
 
 constexpr int STSW_FRAMES = 2;
 
-template <int K>
+template <int K, int INTERP = INTERPOLATION_LINEAR>
 __global__ void stsw_tiled(const float2 *rc, const float2 *cr, const float4 *rx,
                            const float4 *tx, const float *starts, float *pd,
                            float2 *ccf, size_t ns, size_t nc, size_t na,
@@ -521,9 +610,9 @@ __global__ void stsw_tiled(const float2 *rc, const float2 *cr, const float4 *rx,
       float4 pq = parameters(rx, tx, starts, nc, na, voxel, ch, a, 1, fs);
 #pragma unroll
       for (int t = 0; t < STSW_FRAMES; ++t) {
-        ar[t] = add(ar[t], interpolate(rc, pr, ns, nc, na, nt, ch, a,
+        ar[t] = add(ar[t], interpolate<false, INTERP>(rc, pr, ns, nc, na, nt, ch, a,
                                        frame0 + t * FRAME_LANES));
-        aq[t] = add(aq[t], interpolate(cr, pq, ns, nc, na, nt, ch, a,
+        aq[t] = add(aq[t], interpolate<false, INTERP>(cr, pq, ns, nc, na, nt, ch, a,
                                        frame0 + t * FRAME_LANES));
       }
     }
@@ -712,7 +801,7 @@ static bool cooperative_layout(const void *rc, const void *cr, size_t ns,
          reinterpret_cast<std::uintptr_t>(cr) % input_alignment == 0;
 }
 
-template <bool HALF, int METHOD>
+template <bool HALF, int METHOD, int INTERP>
 static rcabeam_status
 launch_cooperative(const void *rc, const void *cr, const float4 *rx,
                    const float4 *tx, const float *starts, float *pd,
@@ -722,7 +811,7 @@ launch_cooperative(const void *rc, const void *cr, const float4 *rx,
                     (128 / FRAME_LANES * OPW_VOXELS_PER_WARP);
   size_t remainder = nt % OPW_BATCH_FRAMES;
 #define COOPERATIVE(B, V, GRID, FIRST)                                         \
-  opw_cooperative<B, V, HALF, METHOD><<<GRID, 128>>>(                          \
+  opw_cooperative<B, V, HALF, METHOD, INTERP><<<GRID, 128>>>(                          \
       static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
       tx, starts, pd, static_cast<float2 *>(signal), ns, nc, na, nt, nv, fs,   \
       FIRST)
@@ -751,7 +840,7 @@ launch_cooperative(const void *rc, const void *cr, const float4 *rx,
   return RCABEAM_SUCCESS;
 }
 
-template <bool HALF>
+template <bool HALF, int INTERP>
 static rcabeam_status ensemble_impl(
     const void *rc, const void *cr, const float *scan, const float *xe,
     const float *ye, const float *angles, const float *starts, float *pd,
@@ -783,7 +872,7 @@ static rcabeam_status ensemble_impl(
   dim3 tiled_grid(grid.x, (nt + FRAME_LANES * REGISTER_FRAMES - 1) /
                               (FRAME_LANES * REGISTER_FRAMES));
 #define TILED(M)                                                               \
-  beamform_tiled<M, HALF && (M == 0)><<<tiled_grid, 128>>>(                                      \
+  beamform_tiled<M, HALF && (M == 0), INTERP><<<tiled_grid, 128>>>(                                      \
       static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
       tx, starts, pd, static_cast<float2 *>(signal), ns, nc, na, nt, nv, fs)
   // OPW, XDoppler, RC-FMAS and separate apertures share the cooperative
@@ -791,7 +880,7 @@ static rcabeam_status ensemble_impl(
   // so the other methods always instantiate the FP32 variant.
 #define COOPERATIVE_OR_TILED(M, H)                                             \
   if (cooperative_layout<H>(rc, cr, ns, nc, na, nt, nv)) {                     \
-    rcabeam_status status = launch_cooperative<H, M>(                          \
+    rcabeam_status status = launch_cooperative<H, M, INTERP>(                          \
         rc, cr, rx, tx, starts, pd, signal, ns, nc, na, nt, nv, fs);           \
     if (status != RCABEAM_SUCCESS)                                             \
       return status;                                                           \
@@ -812,7 +901,7 @@ static rcabeam_status ensemble_impl(
     COOPERATIVE_OR_TILED(2, false);
     break;
   case 3:
-    dmas_batched<<<grid, 128>>>(
+    dmas_batched<INTERP><<<grid, 128>>>(
         static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,
         tx, starts, pd, static_cast<float2 *>(signal), ns, nc, na, nt, nv, fs);
     break;
@@ -820,7 +909,7 @@ static rcabeam_status ensemble_impl(
     dim3 stsw_grid(grid.x, (nt + FRAME_LANES * STSW_FRAMES - 1) /
                                (FRAME_LANES * STSW_FRAMES));
 #define STSW(K)                                                                \
-  stsw_tiled<K><<<stsw_grid, 128>>>(                                           \
+  stsw_tiled<K, INTERP><<<stsw_grid, 128>>>(                                           \
       static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
       tx, starts, pd, static_cast<float2 *>(workspace), ns, nc, na, nt, nv,    \
       fs)
@@ -856,26 +945,53 @@ static rcabeam_status ensemble_impl(
   return RCABEAM_SUCCESS;
 }
 
+template <bool HALF>
+static rcabeam_status ensemble_dispatch(
+    const void *rc, const void *cr, const float *scan, const float *xe,
+    const float *ye, const float *angles, const float *starts, float *pd,
+    void *signal, float *weights, void *workspace, void *geometry_workspace,
+    size_t ns, size_t nc, size_t na, size_t nt, size_t nv, float c, float fs,
+    float fd, float fn, int method, int k, int interpolation) {
+#define ENSEMBLE_IMPL(MODE)                                                    \
+  ensemble_impl<HALF, MODE>(rc, cr, scan, xe, ye, angles, starts, pd, signal,  \
+                            weights, workspace, geometry_workspace, ns, nc,    \
+                            na, nt, nv, c, fs, fd, fn, method, k)
+  switch (interpolation) {
+  case INTERPOLATION_NEAREST:
+    return ENSEMBLE_IMPL(INTERPOLATION_NEAREST);
+  case INTERPOLATION_LINEAR:
+    return ENSEMBLE_IMPL(INTERPOLATION_LINEAR);
+  case INTERPOLATION_CUBIC:
+    return ENSEMBLE_IMPL(INTERPOLATION_CUBIC);
+  default:
+    return RCABEAM_ERROR_ARGUMENT;
+  }
+#undef ENSEMBLE_IMPL
+}
+
 rcabeam_status rcabeam_ensemble_device(
     const void *rc, const void *cr, const float *scan, const float *xe,
     const float *ye, const float *angles, const float *starts, float *pd,
     void *signal, float *weights, void *workspace, void *geometry_workspace,
     size_t ns, size_t nc, size_t na, size_t nt, size_t nv, float c, float fs,
-    float fd, float fn, int method, int k) {
-  return ensemble_impl<false>(rc, cr, scan, xe, ye, angles, starts, pd, signal,
-      weights, workspace, geometry_workspace, ns, nc, na, nt, nv, c, fs, fd,
-      fn, method, k);
+    float fd, float fn, int method, int k, int interpolation) {
+  return ensemble_dispatch<false>(rc, cr, scan, xe, ye, angles, starts, pd,
+                                  signal, weights, workspace,
+                                  geometry_workspace, ns, nc, na, nt, nv, c, fs,
+                                  fd, fn, method, k, interpolation);
 }
 
 rcabeam_status rcabeam_opw_fp16_device(
     const void *rc, const void *cr, const float *scan, const float *xe,
     const float *ye, const float *angles, const float *starts, float *pd,
     void *signal, void *geometry_workspace, size_t ns, size_t nc, size_t na,
-    size_t nt, size_t nv, float c, float fs, float fd, float fn) {
+    size_t nt, size_t nv, float c, float fs, float fd, float fn,
+    int interpolation) {
   if (reinterpret_cast<std::uintptr_t>(rc) % alignof(__half2) != 0 ||
       reinterpret_cast<std::uintptr_t>(cr) % alignof(__half2) != 0)
     return RCABEAM_ERROR_ARGUMENT;
-  return ensemble_impl<true>(rc, cr, scan, xe, ye, angles, starts, pd, signal,
-      nullptr, nullptr, geometry_workspace, ns, nc, na, nt, nv, c, fs, fd, fn,
-      0, 2);
+  return ensemble_dispatch<true>(rc, cr, scan, xe, ye, angles, starts, pd,
+                                 signal, nullptr, nullptr, geometry_workspace,
+                                 ns, nc, na, nt, nv, c, fs, fd, fn, 0, 2,
+                                 interpolation);
 }

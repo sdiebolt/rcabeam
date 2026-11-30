@@ -198,13 +198,16 @@ rcabeam_status rcabeam_pack_ensemble_device(const void* source, void* target, si
  * 16-byte-aligned RC/CR, and input/voxel indices fitting uint32. Other
  * layouts use scalar loads without changing interpolation or accumulation
  * precision.
+ * interpolation: 0 nearest, 1 linear, 2 cubic (Catmull-Rom). All modes accept the
+ * same samples (0 <= index <= n_samples - 1); cubic taps beyond either end repeat
+ * the nearest valid sample. Other values return RCABEAM_ERROR_ARGUMENT.
  * All pointers are device pointers. Launches use the default CUDA stream.
  */
 rcabeam_status rcabeam_ensemble_device(
     const void* rc, const void* cr, const float* scan, const float* xe, const float* ye,
     const float* angles, const float* starts, float* pd, void* signal, float* weights,
     void* workspace, void* geometry_workspace, size_t ns, size_t nc, size_t na, size_t nt, size_t nv,
-    float c, float fs, float fd, float fn, int method, int k
+    float c, float fs, float fd, float fn, int method, int k, int interpolation
 );
 
 /** Pack complex64 channels to complex FP16 (two IEEE half components).
@@ -232,7 +235,7 @@ rcabeam_status rcabeam_opw_fp16_device(
     const void* rc, const void* cr, const float* scan, const float* xe, const float* ye,
     const float* angles, const float* starts, float* pd, void* signal,
     void* geometry_workspace, size_t ns, size_t nc, size_t na, size_t nt, size_t nv,
-    float c, float fs, float fd, float fn
+    float c, float fs, float fd, float fn, int interpolation
 );
 
 #ifdef __cplusplus

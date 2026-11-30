@@ -8,7 +8,7 @@ from typing import Literal, TypedDict
 import numpy as np
 from numpy.typing import NDArray
 
-from rcabeam.sim import RCAGeometry, _scan_coords
+from rcabeam.sim import Interpolation, RCAGeometry, _scan_coords, check_interpolation
 
 Method = Literal["opw", "xdoppler", "rc_fmas", "dmas", "dmas_hybrid", "st_sw", "st_sw_baseband"]
 IQStorage = Literal["float32", "float16"]
@@ -61,10 +61,12 @@ def _run(
     return_signal: bool,
     timings: EnsembleTiming | None,
     iq_storage: IQStorage,
+    interpolation: Interpolation,
 ) -> tuple[NDArray[np.float32], NDArray[np.complex64]]:
     """Validate ensemble inputs and execute the frame-batched CUDA binding."""
     if method not in _METHODS or (method == "apertures" and not return_signal):
         raise ValueError(f"Unknown method: {method}")
+    interpolation_code = check_interpolation(interpolation)
     if iq_storage not in ("float32", "float16") or (iq_storage == "float16" and method != "opw"):
         raise ValueError("IQ storage must be float32, or float16 for OPW only")
     if rc.ndim != 4 or cr.shape != rc.shape or any(n == 0 for n in rc.shape) or rc.shape[0] < 2:
@@ -113,6 +115,7 @@ def _run(
         _METHODS[method],
         k,
         iq_storage == "float16",
+        interpolation_code,
     )
     if timings is not None:
         timings["raw_upload_seconds"] = raw_upload_seconds
@@ -143,6 +146,7 @@ def ensemble_pd_from_channels(
     frame_chunk: int = 128,
     timings: EnsembleTiming | None = None,
     iq_storage: IQStorage = "float32",
+    interpolation: Interpolation = "linear",
 ) -> NDArray[np.float32]:
     """Reconstruct a channel ensemble and reduce it without exporting IQ.
 
@@ -179,6 +183,11 @@ def ensemble_pd_from_channels(
         Input uploads remain complex64. Interpolation/accumulation stay FP32.
         Components must be finite and within +/-65504; underflow and rounding
         can lose weak signals. Rescale inputs explicitly when needed.
+    interpolation
+        Fast-time interpolation of the channel IQ: `nearest`, `linear` (default) or
+        `cubic` (Catmull-Rom). Every mode accepts the same samples; cubic taps beyond
+        either end repeat the nearest valid sample. The two-stage based methods
+        `st_sw_baseband` and `dmas_hybrid` only support `linear`.
 
     Returns
     -------
@@ -200,6 +209,8 @@ def ensemble_pd_from_channels(
     before power reduction. For XDoppler, filter both outputs of
     `beamform_apertures` before forming their complex cross-product.
     """
+    if method in ("dmas_hybrid", "st_sw_baseband") and interpolation != "linear":
+        raise ValueError(f"{method} only supports linear interpolation")
     if method == "dmas_hybrid":
         if iq_storage != "float32":
             raise ValueError("Hybrid DMAS requires float32 IQ storage")
@@ -239,7 +250,7 @@ def ensemble_pd_from_channels(
             timings["raw_upload_seconds"] = perf_counter() - start
         _, power = workspace.reconstruct(*gpu)
         return cp.asnumpy(power)
-    return _run(rc, cr, angles, t_start, grid, geom, method, k, False, timings, iq_storage)[0]
+    return _run(rc, cr, angles, t_start, grid, geom, method, k, False, timings, iq_storage, interpolation)[0]
 
 
 def beamform_ensemble(
@@ -253,6 +264,7 @@ def beamform_ensemble(
     method: Literal["opw", "xdoppler", "rc_fmas"] = "opw",
     timings: EnsembleTiming | None = None,
     iq_storage: IQStorage = "float32",
+    interpolation: Interpolation = "linear",
 ) -> NDArray[np.complex64]:
     """Return linear OPW IQ or the specified nonlinear slow-time signal.
 
@@ -278,6 +290,9 @@ def beamform_ensemble(
         Packed device sample storage; `float16` is OPW-only and requires finite
         components within +/-65504. Uploads/output remain complex64 and
         arithmetic stays FP32, but storage rounding/underflow are not lossless.
+    interpolation
+        Fast-time interpolation of the channel IQ: `nearest`, `linear` (default) or
+        `cubic` (Catmull-Rom).
 
     Returns
     -------
@@ -291,7 +306,7 @@ def beamform_ensemble(
     """
     if method not in ("opw", "xdoppler", "rc_fmas"):
         raise ValueError("Only OPW, XDoppler and RC-FMAS have complex signal outputs")
-    return _run(rc, cr, angles, t_start, grid, geom, method, 2, True, timings, iq_storage)[1]
+    return _run(rc, cr, angles, t_start, grid, geom, method, 2, True, timings, iq_storage, interpolation)[1]
 
 
 def beamform_apertures(
@@ -301,11 +316,13 @@ def beamform_apertures(
     t_start: float | NDArray[np.floating],
     grid: tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]],
     geom: RCAGeometry,
+    *,
+    interpolation: Interpolation = "linear",
 ) -> tuple[NDArray[np.complex64], NDArray[np.complex64]]:
     """Return separately compounded RC and CR IQ, each shaped (nx, nz, ny, frames).
 
-    Acquisition inputs follow beamform_ensemble. Filter these linear ensembles
-    before computing abs(mean(rc_filtered * conj(cr_filtered), axis=-1)).
+    Acquisition inputs and `interpolation` follow beamform_ensemble. Filter these
+    linear ensembles before computing abs(mean(rc_filtered * conj(cr_filtered), axis=-1)).
     """
-    _, iq = _run(rc, cr, angles, t_start, grid, geom, "apertures", 2, True, None, "float32")
+    _, iq = _run(rc, cr, angles, t_start, grid, geom, "apertures", 2, True, None, "float32", interpolation)
     return iq[..., 0, :], iq[..., 1, :]

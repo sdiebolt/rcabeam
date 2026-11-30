@@ -8,6 +8,16 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
+Interpolation = Literal["nearest", "linear", "cubic"]
+INTERPOLATION_MODES: dict[str, int] = {"nearest": 0, "linear": 1, "cubic": 2}
+
+
+def check_interpolation(interpolation: str) -> int:
+    """Return the integer code of an interpolation mode, or raise ValueError."""
+    if interpolation not in INTERPOLATION_MODES:
+        raise ValueError(f"interpolation must be one of {sorted(INTERPOLATION_MODES)}, not {interpolation!r}")
+    return INTERPOLATION_MODES[interpolation]
+
 
 @dataclass(frozen=True)
 class RCAGeometry:
@@ -208,6 +218,7 @@ def delay_rca_channels(
     config: Literal["RC", "CR"],
     *,
     use_cuda: bool = True,
+    interpolation: Interpolation = "linear",
 ) -> np.ndarray:
     """Reference NumPy RCA delay-and-sum into per-angle volumes.
 
@@ -235,7 +246,9 @@ def delay_rca_channels(
         Per-angle DAS IQ volumes with shape `(nx, nz, ny, n_angles)`.
     """
     x, z, y = grid
-    if use_cuda:
+    check_interpolation(interpolation)
+    # The per-frame CUDA delay kernels only implement linear interpolation.
+    if use_cuda and interpolation == "linear":
         try:
             from rcabeam._cuda_impl import delay_rca_channels as cuda_delay_rca_channels
         except ImportError:
@@ -261,7 +274,9 @@ def delay_rca_channels(
             )
             return out.reshape((len(x), len(z), len(y), len(angles)))
 
-    _, angles_out, _ = _delay_numpy(iq_ch, angles, t_start, grid, geom, config, channels_out=False)
+    _, angles_out, _ = _delay_numpy(
+        iq_ch, angles, t_start, grid, geom, config, channels_out=False, interpolation=interpolation
+    )
     return angles_out
 
 
@@ -274,6 +289,7 @@ def delay_rca_channel_data(
     config: Literal["RC", "CR"],
     *,
     use_cuda: bool = True,
+    interpolation: Interpolation = "linear",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Reference NumPy RCA delay into channel sums and per-angle volumes.
 
@@ -302,7 +318,9 @@ def delay_rca_channel_data(
         Dynamic-aperture active channel count with shape `(nx, nz, ny)`.
     """
     x, z, y = grid
-    if use_cuda:
+    check_interpolation(interpolation)
+    # The per-frame CUDA delay kernels only implement linear interpolation.
+    if use_cuda and interpolation == "linear":
         try:
             from rcabeam._cuda_impl import delay_rca_channel_data as cuda_delay_rca_channel_data
         except ImportError:
@@ -334,15 +352,38 @@ def delay_rca_channel_data(
             shape = (len(x), len(z), len(y))
             return channel_sum.reshape((*shape, nch)), angle_sum.reshape((*shape, n_angles)), n_active.reshape(shape)
 
-    return _delay_numpy(iq_ch, angles, t_start, grid, geom, config, channels_out=True)
+    return _delay_numpy(iq_ch, angles, t_start, grid, geom, config, channels_out=True, interpolation=interpolation)
+
+
+def _interpolate(iq, channels, lower, w, interpolation):
+    """Interpolate fast-time samples; taps past either end repeat the nearest valid sample.
+
+    ``iq`` is ``(samples, channels, frames)``, ``lower`` the floor of each fractional
+    sample index and ``w`` its fractional part. Cubic is the Catmull-Rom spline.
+    """
+    last = iq.shape[0] - 1
+
+    def tap(offset):
+        return iq[np.clip(lower + offset, 0, last), channels]
+
+    if interpolation == "nearest":
+        return tap(0) * (w < 0.5) + tap(1) * (w >= 0.5)
+    if interpolation == "linear":
+        return (1 - w) * tap(0) + w * tap(1)
+    p0, p1, p2, p3 = tap(-1), tap(0), tap(1), tap(2)
+    a = 0.5 * (-p0 + 3 * (p1 - p2) + p3)
+    b = p0 - 2.5 * p1 + 2 * p2 - 0.5 * p3
+    c = 0.5 * (p2 - p0)
+    return ((a * w + b) * w + c) * w + p1
 
 
 # Maximum voxel/channel pairs per temporary, independent of image dimensions.
 _DELAY_BLOCK_PAIRS = 65536
 
 
-def _delay_numpy(iq, angles, t_start, grid, geom, config, *, channels_out, aperture_depth=None):
+def _delay_numpy(iq, angles, t_start, grid, geom, config, *, channels_out, aperture_depth=None, interpolation="linear"):
     """Delay one frame or a trailing frame batch with shared sample geometry."""
+    check_interpolation(interpolation)
     if config not in ("RC", "CR"):
         raise ValueError("config must be 'RC' or 'CR'")
     x, z, y = map(np.asarray, grid)
@@ -381,7 +422,7 @@ def _delay_numpy(iq, angles, t_start, grid, geom, config, *, channels_out, apert
             sample = np.clip(sample, 0, ns - 1)
             lower = sample.astype(np.intp)
             w = (sample - lower).astype(np.float32)[..., None]
-            delayed = (1 - w) * iq[lower, channels, m] + w * iq[np.minimum(lower + 1, ns - 1), channels, m]
+            delayed = _interpolate(iq[:, :, m], channels, lower, w, interpolation)
             delayed *= (np.exp(2j * np.pi * geom.f_demod * tau) * (active & valid))[..., None]
             per_angle[block, m] = delayed.sum(axis=1)
             if per_channel is not None:

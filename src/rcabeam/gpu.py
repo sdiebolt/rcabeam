@@ -10,7 +10,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from rcabeam.ensemble import IQStorage, opw_voxel_order
-from rcabeam.sim import RCAGeometry, _scan_coords
+from rcabeam.sim import Interpolation, RCAGeometry, _scan_coords, check_interpolation
 
 
 class OpwWorkspace:
@@ -30,6 +30,8 @@ class OpwWorkspace:
     spatial_order
         Traverse lateral patches and restore canonical IQ/power on the GPU.
         Allocates an additional full IQ buffer. Default keeps canonical traversal.
+    interpolation
+        Fast-time interpolation: `nearest`, `linear` (default) or `cubic` (Catmull-Rom).
 
     Raises
     ------
@@ -56,12 +58,14 @@ class OpwWorkspace:
         *,
         iq_storage: IQStorage = "float32",
         spatial_order: bool = False,
+        interpolation: Interpolation = "linear",
     ) -> None:
         """Validate and snapshot metadata, then allocate reusable device buffers."""
         if len(channel_shape) != 4 or any(index(n) < 1 for n in channel_shape) or channel_shape[0] < 2:
             raise ValueError("Expected nonempty (samples, channels, angles, frames), samples >=2")
         if iq_storage not in ("float32", "float16"):
             raise ValueError("IQ storage must be float32 or float16")
+        self._interpolation = check_interpolation(interpolation)
         self._channel_shape = tuple(index(n) for n in channel_shape)
         ns, nc, na, nt = self._channel_shape
         if any(np.ndim(v) != 1 for v in (angles, geom.x_el, geom.y_el)):
@@ -200,6 +204,7 @@ class OpwWorkspace:
                 *self._channel_shape,
                 *self._constants,
                 self._half,
+                self._interpolation,
             )
             if self._inverse is not None:
                 cp.take(self._signal, self._inverse, axis=0, out=self._iq.reshape(self._signal.shape))

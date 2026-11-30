@@ -503,11 +503,12 @@ double ensemble_from_channels(
     nb::ndarray<float, nb::shape<-1, 2>, nb::c_contig> pd,
     nb::ndarray<std::complex<float>, nb::ndim<2>, nb::c_contig> signal,
     nb::ndarray<float, nb::ndim<1>, nb::c_contig> weights,
-    float c, float fs, float fd, float fn, int method, int k, bool half_storage
+    float c, float fs, float fd, float fn, int method, int k, bool half_storage, int interpolation
 ) {
     size_t ns=rc.shape(0), nc=rc.shape(1), na=rc.shape(2), nt=rc.shape(3), nv=scan.shape(0);
     for (size_t axis=0; axis<4; ++axis) if (rc.shape(axis) != cr.shape(axis)) throw std::invalid_argument("RC/CR ensemble shapes must match");
     if (ns<2 || !nc || !na || !nt || !nv || method<0 || method>5) throw std::invalid_argument("invalid ensemble dimensions or method");
+    if (interpolation<0 || interpolation>2) throw std::invalid_argument("interpolation must be 0 (nearest), 1 (linear) or 2 (cubic)");
     if (xe.shape(0)!=nc || ye.shape(0)!=nc || angles.shape(0)!=na || starts.shape(0)!=na) throw std::invalid_argument("geometry must match channel data");
     size_t signal_planes = method == 5 ? 2 : 1;
     if (method == 5 && signal.shape(0) == 0) throw std::invalid_argument("separate apertures require signal output");
@@ -559,9 +560,9 @@ double ensemble_from_channels(
     for (size_t start=0; start<nv; start+=tile) {
         size_t count=nv-start<tile ? nv-start:tile;
         if (half_storage) {
-            check_status(rcabeam_opw_fp16_device(packed_rc.ptr,packed_cr.ptr,ds+3*start,dx,dy,da,dt,dp+2*start,di ? di+start*nt:nullptr,geometry_workspace.ptr,ns,nc,na,nt,count,c,fs,fd,fn));
+            check_status(rcabeam_opw_fp16_device(packed_rc.ptr,packed_cr.ptr,ds+3*start,dx,dy,da,dt,dp+2*start,di ? di+start*nt:nullptr,geometry_workspace.ptr,ns,nc,na,nt,count,c,fs,fd,fn,interpolation));
         } else {
-            check_status(rcabeam_ensemble_device(packed_rc.ptr,packed_cr.ptr,ds+3*start,dx,dy,da,dt,dp+2*start,di ? di+start*nt*signal_planes:nullptr,dw ? dw+start:nullptr,workspace.ptr,geometry_workspace.ptr,ns,nc,na,nt,count,c,fs,fd,fn,method,k));
+            check_status(rcabeam_ensemble_device(packed_rc.ptr,packed_cr.ptr,ds+3*start,dx,dy,da,dt,dp+2*start,di ? di+start*nt*signal_planes:nullptr,dw ? dw+start:nullptr,workspace.ptr,geometry_workspace.ptr,ns,nc,na,nt,count,c,fs,fd,fn,method,k,interpolation));
         }
     }
     check_cuda(cudaDeviceSynchronize());
@@ -626,8 +627,9 @@ void opw_from_packed(
     nb::ndarray<std::complex<float>, nb::ndim<2>, nb::c_contig> signal,
     nb::ndarray<unsigned char, nb::ndim<1>, nb::c_contig> geometry_workspace,
     size_t ns, size_t nc, size_t na, size_t nt,
-    float c, float fs, float fd, float fn, bool half_storage
+    float c, float fs, float fd, float fn, bool half_storage, int interpolation
 ) {
+    if (interpolation<0 || interpolation>2) throw std::invalid_argument("interpolation must be 0 (nearest), 1 (linear) or 2 (cubic)");
     size_t nv=scan.shape(0), tile=nv<16384 ? nv:16384;
     if (ns<2 || !nc || !na || !nt || !nv || ns>SIZE_MAX/nc/na/nt/8)
         throw std::invalid_argument("invalid packed dimensions");
@@ -644,9 +646,9 @@ void opw_from_packed(
     for (size_t start=0; start<nv; start+=tile) {
         size_t count=nv-start<tile ? nv-start:tile;
         if (half_storage) {
-            check_status(rcabeam_opw_fp16_device(rc.data(),cr.data(),scan.data()+3*start,xe.data(),ye.data(),angles.data(),starts.data(),pd.data()+2*start,signal.data()+start*nt,geometry_workspace.data(),ns,nc,na,nt,count,c,fs,fd,fn));
+            check_status(rcabeam_opw_fp16_device(rc.data(),cr.data(),scan.data()+3*start,xe.data(),ye.data(),angles.data(),starts.data(),pd.data()+2*start,signal.data()+start*nt,geometry_workspace.data(),ns,nc,na,nt,count,c,fs,fd,fn,interpolation));
         } else {
-            check_status(rcabeam_ensemble_device(rc.data(),cr.data(),scan.data()+3*start,xe.data(),ye.data(),angles.data(),starts.data(),pd.data()+2*start,signal.data()+start*nt,nullptr,nullptr,geometry_workspace.data(),ns,nc,na,nt,count,c,fs,fd,fn,0,2));
+            check_status(rcabeam_ensemble_device(rc.data(),cr.data(),scan.data()+3*start,xe.data(),ye.data(),angles.data(),starts.data(),pd.data()+2*start,signal.data()+start*nt,nullptr,nullptr,geometry_workspace.data(),ns,nc,na,nt,count,c,fs,fd,fn,0,2,interpolation));
         }
     }
     check_cuda(cudaStreamSynchronize(nullptr));
@@ -661,11 +663,11 @@ NB_MODULE(_cuda_impl, m) {
         "rc"_a.noconvert(), "cr"_a.noconvert(), "scan"_a.noconvert(), "xe"_a.noconvert(), "ye"_a.noconvert(),
         "angles"_a.noconvert(), "starts"_a.noconvert(), "pd"_a.noconvert(), "signal"_a.noconvert(),
         "geometry_workspace"_a.noconvert(), "ns"_a, "nc"_a, "na"_a, "nt"_a,
-        "c"_a, "fs"_a, "fd"_a, "fn"_a, "half_storage"_a);
+        "c"_a, "fs"_a, "fd"_a, "fn"_a, "half_storage"_a, "interpolation"_a);
     m.def("ensemble_from_channels", &ensemble_from_channels, nb::call_guard<nb::gil_scoped_release>(),
         "rc"_a.noconvert(), "cr"_a.noconvert(), "scan"_a.noconvert(), "xe"_a.noconvert(), "ye"_a.noconvert(),
         "angles"_a.noconvert(), "starts"_a.noconvert(), "pd"_a.noconvert(), "signal"_a.noconvert(), "weights"_a.noconvert(),
-        "c"_a, "fs"_a, "fd"_a, "fn"_a, "method"_a, "k"_a, "half_storage"_a = false);
+        "c"_a, "fs"_a, "fd"_a, "fn"_a, "method"_a, "k"_a, "half_storage"_a = false, "interpolation"_a = 1);
     m.def("opw", &opw, nb::call_guard<nb::gil_scoped_release>(), "iq"_a.noconvert(), "out"_a.noconvert());
     m.def("xdoppler_pd", &xdoppler_pd, nb::call_guard<nb::gil_scoped_release>(), "iq"_a.noconvert(), "out"_a.noconvert(), "rc_start"_a, "rc_count"_a, "cr_start"_a, "cr_count"_a);
     m.def("rc_fmas_pd", &rc_fmas_pd, nb::call_guard<nb::gil_scoped_release>(), "iq"_a.noconvert(), "out"_a.noconvert(), "rc_start"_a, "rc_count"_a, "cr_start"_a, "cr_count"_a);
