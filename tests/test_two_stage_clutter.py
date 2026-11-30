@@ -1,7 +1,6 @@
 """Matched channel filtering isolates two-stage reconstruction, not basis changes."""
 
 import importlib
-import json
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -22,7 +21,6 @@ def experiment(monkeypatch):
 @pytest.mark.parametrize(
     "args",
     [
-        [],
         ["--rank-start", "-1"],
         ["--rank-start", "201"],
         ["--rank-start", "2", "--rank-stop", "1"],
@@ -37,7 +35,7 @@ def experiment(monkeypatch):
 def test_invalid_arguments(monkeypatch, args):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
     with pytest.raises(SystemExit, match="2"):
-        importlib.import_module("benchmark").main(["--suite", "pipeline", *args])
+        importlib.import_module("benchmark").main(args)
 
 
 def test_quality_uses_identical_filtered_channels_and_numpy_reference(experiment, monkeypatch):
@@ -109,33 +107,10 @@ def test_chunked_iq_error_is_double_precision_and_profiles_shift(experiment, mon
     assert profiles[1]["peak_shift_m"] is None
 
 
-@pytest.mark.parametrize("save", [False, True])
-def test_full_pipeline_smoke_compact_output_and_json(experiment, tmp_path, capsys, save):
-    path = tmp_path / "details.json"
-    args = [
-        "--grid",
-        "3",
-        "--elements",
-        "4",
-        "--angles",
-        "2",
-        "--frames",
-        "7",
-        "--rank-start",
-        "2",
-        "--density",
-        "8",
-        "16",
-        "--frame-chunk",
-        "3",
-        "--repeat",
-        "1",
-    ]
-    if save:
-        args += ["--output", str(path)]
-    report = importlib.import_module("benchmark").main(["--suite", "pipeline", *args])
-    aggregate = report
-    report = aggregate["suites"]["pipeline"]
+def test_full_pipeline_smoke_compact_output(experiment, capsys):
+    report = experiment.run(
+        grid=3, elements=4, angles=2, frames=7, rank_start=2, rank_stop=7, density=[8, 16], frame_chunk=3, repeat=1
+    )
     assert report["stage"] == "two_stage_channel_clutter"
     for key, case in report["results"]["cases"].items():
         assert "skipped" not in case and "failed" not in case
@@ -151,10 +126,6 @@ def test_full_pipeline_smoke_compact_output_and_json(experiment, tmp_path, capsy
     assert "Matched channel-filtered" in text and "2-stage 8" in text
     assert '"basis"' not in text and '"telemetry_' not in text
     assert len(text.splitlines()) < 50
-    if save:
-        assert json.loads(path.read_text()) == aggregate
-    else:
-        assert not path.exists()
 
 
 def test_empty_band_is_explicitly_undefined_for_relative_metrics(experiment):

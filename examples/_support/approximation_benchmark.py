@@ -1,4 +1,4 @@
-"""Compare filtered St-SW or DMAS on identical synthetic acquisitions."""
+"""Benchmark channel-filtered RCA methods on identical synthetic acquisitions."""
 
 from random import Random
 from statistics import median
@@ -7,7 +7,7 @@ from time import perf_counter
 import cupy as cp
 import numpy as np
 
-from rcabeam.gpu_clutter import apply_temporal_filter, temporal_basis
+from rcabeam.gpu_clutter import svd_clutter_filter
 
 from .approximation import hybrid_dmas, stsw_maps
 from .clutter_scene import clutter_scene
@@ -24,11 +24,18 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
             name: lambda data, n=n: stsw_maps(data, steering, axes, geom, n)
             for n, name in enumerate(("conventional", "one_plane", "two_planes"))
         }
-    else:
+    elif family == "dmas":
         methods = {
             "conventional": lambda data: (native_maps(data, axes, geom, steering, "dmas")[0],),
             "hybrid": lambda data: (hybrid_dmas(data, steering, axes, geom, frame_chunk=frame_chunk),),
         }
+    elif family == "xdoppler-rc-fmas":
+        methods = {
+            name: lambda data, m=name: (native_maps(data, axes, geom, steering, m)[0],)
+            for name in ("xdoppler", "rc_fmas")
+        }
+    else:
+        raise ValueError(f"Unknown filtered method family {family}")
     bus = cp.cuda.Device().pci_bus_id
     warm, trials = {}, {name: [] for name in methods}
     rng = Random(42)
@@ -41,10 +48,11 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
                 cp.cuda.Stream.null.synchronize()
                 begin = perf_counter()
                 inputs = tuple(map(cp.asarray, raw))
-                _, basis = temporal_basis(inputs, method="gram", precision="complex64")
-                filtered = apply_temporal_filter(inputs, basis, rank_start=rank_start, rank_stop=rank_stop)
+                filtered = svd_clutter_filter(
+                    inputs, method="svd", precision="complex64", rank_start=rank_start, rank_stop=rank_stop
+                )
                 maps = methods[name](filtered)
-                del inputs, basis, filtered
+                del inputs, filtered
                 elapsed = (perf_counter() - begin) * 1000
             if trial == 0:
                 if not all(np.isfinite(v).all() for v in maps):
@@ -57,6 +65,10 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
     labels = ("weighted_power", "weights") if family == "st-sw" else ("response",)
     results = {}
     for name, times in trials.items():
+        if family == "xdoppler-rc-fmas":
+            results[name] = dict(median_ms=median(times), trials_ms=times)
+            print(f"Filtered {name}: {median(times):.1f} ms")
+            continue
         errors = {}
         for label, value, ref in zip(labels, warm[name], warm["conventional"], strict=True):
             reference = ref.astype(np.float64)
@@ -81,7 +93,9 @@ def run(*, family, grid, elements, angles, frames, repeat, rank_start, rank_stop
             metrics["target_peak_ratios"] = peaks
         results[name] = metrics
         print(f"{family} {name}: {median(times):.1f} ms, relative L2 {errors}")
-    report = dict(methods=results, channel_shape=list(raw[0].shape), rank_start=rank_start, rank_stop=rank_stop)
+    report = dict(
+        filter="svd64", methods=results, channel_shape=list(raw[0].shape), rank_start=rank_start, rank_stop=rank_stop
+    )
     if family == "dmas":
         report["frame_chunk"] = frame_chunk
     return report

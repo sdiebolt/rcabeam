@@ -103,11 +103,14 @@ def native_maps(raw, grid, geom, angles, method):
     """Reconstruct host or device channels, retaining the normalized St-SW weight map."""
     from rcabeam._cuda_impl import ensemble_from_channels
 
-    from rcabeam.ensemble import _METHODS
+    from rcabeam.ensemble import _METHODS, opw_voxel_order
     from rcabeam.sim import _scan_coords
 
     scan = _scan_coords(grid)
     shape = tuple(map(len, grid))
+    order = opw_voxel_order(shape) if method in ("xdoppler", "rc_fmas") else None
+    if order is not None:
+        scan = np.ascontiguousarray(scan[order])
     pd = np.empty((len(scan), 2), np.float32)
     weights = np.empty(len(scan) if method == "st_sw" else 0, np.float32)
     ensemble_from_channels(
@@ -128,6 +131,10 @@ def native_maps(raw, grid, geom, angles, method):
         2,
         False,
     )
+    if order is not None:
+        volume = np.empty(shape, dtype=np.float32)
+        volume.flat[order] = pd[:, 0]
+        return volume, None
     volume = pd[:, 0].reshape(shape)
     if not weights.size:
         return volume, None

@@ -1,1 +1,1 @@
-"""Internal example helpers; use benchmark.py, visualize.py or storage_estimate.py."""
+"""Internal helpers shared by the benchmark, visualization and storage examples."""

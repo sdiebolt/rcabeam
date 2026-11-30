@@ -4,24 +4,24 @@ The throughput target is one 200-frame ensemble every 400 ms at 500 Hz. For a fi
 
 ## Run a comparison
 
-Use `examples/benchmark.py`. The default RCA workload has 80+80 receivers, 16 angles per aperture, 368 IQ samples at 20 MS/s and a 15 MHz carrier. The grid spans 4–12 mm in depth with 80 × 157 × 80 voxels in (x, z, y) order. Complex64 RC and CR inputs occupy about 1.51 GB together. Conventional GPU packing can add another 1.51 GB, and exporting image IQ adds 1.61 GB.
+Use `examples/benchmark.py`. The default RCA workload has 80+80 receivers, 16 angles per aperture, 368 IQ samples at 20 MS/s and a 15 MHz carrier. The grid spans 4–12 mm in depth with 80 × 157 × 80 voxels in (x, z, y) order. Complex64 RC and CR inputs occupy about 1.51 GB together. Packing the channels for conventional reconstruction can add another 1.51 GB, and exporting image IQ adds 1.61 GB.
 
 | Suite | Comparison |
 |---|---|
 | `reconstruction` | Unfiltered RCA methods on five targets with common slow-time phase. Reports the best warmed trial and its paired raw upload. The optional mach FPM row uses a different acquisition and grid. |
-| `clutter` | Direct SVD and temporal-Gram EVD at both precisions, in image and shared-channel domains. Compares power to same-domain complex128 SVD and reports tissue and blood retention. |
 | `pipeline` | Conventional and two-stage OPW at 8, 16 and 32 samples per wavelength. Quality checks use identical filtered channels. Each timed trial estimates and applies the filter afresh. |
+| `xdoppler-rc-fmas` | XDoppler and RC-FMAS on the same channel-filtered mixture, including transfers and filtering. |
 | `st-sw` | Conventional and one-/two-plane baseband St-SW on filtered channels. Reports timing and errors for weighted power and similarity weights. |
 | `dmas` | Conventional and half-sample cubic hybrid DMAS on filtered channels. Reports timing and error for the ensemble-mean response. |
 
-Filtered suites use a seeded mixture of tissue, blood and noise. Set the retained rank interval explicitly. The following small run checks all five suites and writes per-suite results. For a workload measurement, use the default dimensions and several repeats on an idle GPU.
+Filtered suites use a seeded mixture of tissue, blood and noise. Every beamformer run includes all five comparisons and uses direct complex64 SVD for channel filtering. Filtering drops the strongest fifth of temporal modes by default, rounded down (40 of 200). Override the retained interval with `--rank-start` and `--rank-stop`. The following small run checks all five suites and writes per-suite results. For a workload measurement, use the default dimensions and several repeats without competing workloads.
 
 ```bash
-uv run --no-sync examples/benchmark.py --suite all --grid 3 --elements 4 \
+uv run --no-sync examples/benchmark.py --grid 3 --elements 4 \
     --angles 2 --frames 7 --rank-start 2 --repeat 1 --output smoke.json
 ```
 
-Simulation, first-use compilation and quality checks are outside the timed reconstruction. Filtered suite comparisons report warmed medians. The JSON report records trials and suite-specific diagnostics. Use `--extended-clutter` with `clutter` or `all` to test weak-mode loss against independent NumPy SVD on controlled spectra. Forming the Gram matrix squares the condition number, which matters especially near the retained-band boundary.
+Simulation, first-use compilation and quality checks are outside the timed reconstruction. Filtered suite comparisons report warmed medians. The JSON report records trials and suite-specific diagnostics. Run `uv run --no-sync examples/benchmark_clutter.py` to compare direct SVD and Gram/EVD at both precisions in the channel and image domains. Add `--extended-clutter` there to test weak-mode loss against independent NumPy SVD on controlled spectra. Forming the Gram matrix squares the condition number, which matters especially near the retained-band boundary.
 
 ## Host-side measurements
 
@@ -36,7 +36,7 @@ The table compares warmed NumPy medians before and after the changes. Each pair 
 
 The two-stage reference reuses delay geometry across frames. St-SW reuses each subset pair’s energy across correlations. Scan coordinates are written directly into their final buffer, and pulse synthesis uses a real inverse FFT.
 
-## Historical GPU measurements
+## Historical beamformer measurements
 
 Each row compares two methods on the same synthetic acquisition. The timings predate the current implementation.
 
@@ -49,10 +49,10 @@ Each row compares two methods on the same synthetic acquisition. The timings pre
 
 The filtered comparisons retained ranks [3, 200). The one-plane St-SW and hybrid DMAS measurements met the synthetic throughput target with measurable changes in output. Historical DMAS timings used full-frame reconstruction. The current benchmark uses the viewer’s bounded frame chunks.
 
-Increasing hybrid DMAS from 32 to 128 frames per chunk reduced the median host-IQ-to-host-output time from 401.4 to 367.0 ms over three warmed CUDA trials. Peak active CuPy scratch increased from 0.99 to 3.61 GiB, excluding the resident input. The relative L2 difference between chunk sizes was 3.7 × 10⁻⁸. The default is 32 frames. Use `--dmas-frame-chunk 128` with the `dmas` or `all` suite to reproduce the larger-chunk configuration.
+Increasing hybrid DMAS from 32 to 128 frames per chunk reduced the median host-IQ-to-host-output time from 401.4 to 367.0 ms over three warmed CUDA trials. Peak active CuPy scratch increased from 0.99 to 3.61 GiB, excluding the resident input. The relative L2 difference between chunk sizes was 3.7 × 10⁻⁸. The benchmark uses 128 frames per chunk by default. Use `--dmas-frame-chunk 32` for the lower-memory configuration.
 
 ## Open work
 
-- Measure complete filtered workloads on the target GPU alongside component error, blood-target contrast and spatial profiles. Full-volume power error can hide local differences in weak signals.
+- Measure complete filtered workloads alongside component error, blood-target contrast and spatial profiles. Full-volume power error can hide local differences in weak signals.
 - Validate the approximation and rank cutoff on acquired IQ. Fixed scatterers with varying complex amplitudes model only part of the acquisition physics.
 - Measure RF-to-IQ processing and hardware ingress separately. The benchmark starts with host IQ and measures ordinary host-to-device transfers.

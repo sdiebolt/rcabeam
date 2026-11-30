@@ -1,4 +1,4 @@
-"""The three example entry points route lazily and keep GPU trials monitored."""
+"""The example entry points route lazily and keep GPU trials monitored."""
 
 import importlib
 import sys
@@ -12,14 +12,6 @@ import pytest
 @pytest.fixture
 def examples(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
-
-
-def test_benchmark_runs_all_methods_without_arguments(examples, monkeypatch):
-    entry = importlib.import_module("benchmark")
-    calls = []
-    monkeypatch.setitem(sys.modules, "_support.rca_benchmark", SimpleNamespace(main=lambda **kw: calls.append(1)))
-    entry.main([])
-    assert calls == [1]
 
 
 @pytest.mark.parametrize("args", [["two-stage"], ["--method", "opw"], ["--no-matrix"]])
@@ -125,6 +117,6 @@ def test_visualization_invalid_configuration(examples, args):
         importlib.import_module("visualize").main(args)
 
 
-def test_only_three_example_scripts():
+def test_example_scripts():
     root = Path(__file__).resolve().parents[1] / "examples"
-    assert {p.name for p in root.glob("*.py")} == {"benchmark.py", "visualize.py", "storage_estimate.py"}
+    assert {p.name for p in root.glob("*.py")} == {"benchmark_clutter.py", "benchmark.py", "visualize.py", "storage_estimate.py"}

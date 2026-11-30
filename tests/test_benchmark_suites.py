@@ -6,6 +6,7 @@ import sys
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -35,28 +36,23 @@ def runners(entry, monkeypatch):
     return calls
 
 
-def test_no_arguments_preserve_original_call(entry, runners):
+def test_no_arguments_run_all_suites(entry, runners):
     report = entry.main([])
-    assert runners == [("rca_benchmark", (), entry.DEFAULTS)]
-    assert set(report["suites"]) == {"reconstruction"}
+    assert tuple(report["suites"]) == entry.SUITES
+    assert runners[0] == ("rca_benchmark", (), dict(grid=80, elements=80, angles=16, frames=200, repeat=3))
+    assert all(kw["rank_start"] == 40 and kw["rank_stop"] == 200 for _, _, kw in runners[1:])
+    assert runners[-1][2]["frame_chunk"] == 128
 
 
-@pytest.mark.parametrize("suite, module", [("clutter", "clutter_benchmark"), ("pipeline", "two_stage_clutter")])
-def test_single_filter_suite(entry, runners, suite, module):
-    report = entry.main(["--suite", suite, "--rank-start", "3", "--rank-stop", "100"])
-    expected = dict(**entry.DEFAULTS, rank_start=3, rank_stop=100)
-    if suite == "pipeline":
-        expected.update(density=[8, 16, 32], frame_chunk=32)
-    assert runners == [(module, (), expected)]
-    assert set(report["suites"]) == {suite}
+def test_default_rank_scales_with_frame_count(entry, runners):
+    entry.main(["--frames", "17"])
+    assert runners[-1][2]["rank_start"] == 3
 
 
 def test_all_routes_shared_settings_and_writes_one_report(entry, runners, tmp_path, capsys):
     path = tmp_path / "benchmark.json"
     report = entry.main(
         [
-            "--suite",
-            "all",
             "--grid",
             "3",
             "--elements",
@@ -86,8 +82,8 @@ def test_all_routes_shared_settings_and_writes_one_report(entry, runners, tmp_pa
     filtered = dict(**common, rank_start=2, rank_stop=6)
     assert runners == [
         ("rca_benchmark", (), common),
-        ("clutter_benchmark", (), filtered),
         ("two_stage_clutter", (), dict(**filtered, density=[8, 16], frame_chunk=3)),
+        ("approximation_benchmark", (), dict(**filtered, family="xdoppler-rc-fmas")),
         ("approximation_benchmark", (), dict(**filtered, family="st-sw")),
         ("approximation_benchmark", (), dict(**filtered, family="dmas", frame_chunk=128)),
     ]
@@ -97,7 +93,8 @@ def test_all_routes_shared_settings_and_writes_one_report(entry, runners, tmp_pa
 
 
 def test_extended_precision_is_opt_in_and_has_separate_fixture(entry, runners):
-    report = entry.main(["--suite", "clutter", "--rank-start", "3", "--frames", "200", "--extended-clutter"])
+    report = importlib.import_module("benchmark_clutter").main(["--extended-clutter"])
+    assert runners[0][0] == "clutter_benchmark"
     assert runners[-2:] == [
         ("clutter_accuracy", (), {"input_dtype": "complex64"}),
         ("clutter_accuracy", (), {"input_dtype": "complex128"}),
@@ -108,28 +105,19 @@ def test_extended_precision_is_opt_in_and_has_separate_fixture(entry, runners):
 @pytest.mark.parametrize(
     "args",
     [
-        ["--suite", "missing"],
-        ["--suite", "clutter"],
-        ["--suite", "pipeline"],
         ["--suite", "all"],
-        ["--rank-start", "3"],
-        ["--rank-stop", "3"],
         ["--grid", "0"],
         ["--frames", "1"],
+        ["--angles", "1"],
         ["--repeat", "0"],
-        ["--extended-clutter"],
-        ["--density", "8"],
-        ["--frame-chunk", "4"],
-        ["--suite", "st-sw", "--rank-start", "3", "--dmas-frame-chunk", "128"],
-        ["--suite", "dmas", "--rank-start", "3", "--dmas-frame-chunk", "0"],
-        ["--suite", "pipeline", "--rank-start", "-1"],
-        ["--suite", "pipeline", "--rank-start", "3", "--rank-stop", "2"],
-        ["--suite", "all", "--frames", "7", "--rank-start", "8"],
-        ["--suite", "all", "--rank-start", "3", "--frame-chunk", "0"],
-        ["--suite", "all", "--rank-start", "3", "--density", "nan"],
-        ["--suite", "all", "--rank-start", "3", "--density", "1"],
-        ["--suite", "all", "--rank-start", "3", "--density", "8", "8"],
-        ["--suite", "pipeline", "--rank-start", "3", "--extended-clutter"],
+        ["--rank-start", "-1"],
+        ["--rank-stop", "2"],
+        ["--rank-start", "201"],
+        ["--frame-chunk", "0"],
+        ["--dmas-frame-chunk", "0"],
+        ["--density", "nan"],
+        ["--density", "1"],
+        ["--density", "8", "8"],
     ],
 )
 def test_invalid_arguments_before_optional_imports(entry, monkeypatch, args):
@@ -143,7 +131,7 @@ def test_help_before_optional_imports(entry, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="0"):
         entry.main(["--help"])
     text = capsys.readouterr().out
-    assert "--suite" in text and "--extended-clutter" in text and "two-stage" in text
+    assert "--suite" not in text and "--extended-clutter" not in text and "two-stage" in text
 
 
 def test_strict_report_rejects_nonfinite_details(entry, runners, monkeypatch, tmp_path):
@@ -166,37 +154,50 @@ def test_real_gpu_all_suites(entry, monkeypatch, tmp_path):
         monkeypatch.setattr(module, "monitor_gpu", lambda bus: nullcontext([]))
     monkeypatch.setattr(reconstruction, "_matrix_reference", lambda *args: None)
     path = tmp_path / "all.json"
-    report = entry.main(
-        [
-            "--suite",
-            "all",
-            "--grid",
-            "3",
-            "--elements",
-            "4",
-            "--angles",
-            "2",
-            "--frames",
-            "7",
-            "--repeat",
-            "1",
-            "--rank-start",
-            "2",
-            "--density",
-            "8",
-            "--frame-chunk",
-            "3",
-            "--dmas-frame-chunk",
-            "4",
-            "--output",
-            str(path),
-        ]
-    )
+    import rcabeam.gpu_clutter as gpu_clutter
+
+    with (
+        patch.object(gpu_clutter, "_direct_svd", wraps=gpu_clutter._direct_svd) as solver,
+        patch.object(gpu_clutter.cp.linalg, "eigh", side_effect=AssertionError("Unexpected Gram/EVD")),
+    ):
+        report = entry.main(
+            [
+                "--grid",
+                "3",
+                "--elements",
+                "4",
+                "--angles",
+                "2",
+                "--frames",
+                "7",
+                "--repeat",
+                "1",
+                "--rank-start",
+                "2",
+                "--density",
+                "8",
+                "--frame-chunk",
+                "3",
+                "--dmas-frame-chunk",
+                "4",
+                "--output",
+                str(path),
+            ]
+        )
+    assert solver.call_count > 0
+    assert all(call.kwargs["precision"] == "complex64" for call in solver.call_args_list)
     assert json.loads(path.read_text()) == report
     assert set(report["suites"]) == set(entry.SUITES)
     reconstructed = report["suites"]["reconstruction"]
     assert reconstructed["channel_shape"] == [368, 4, 2, 7]
     assert all(len(trials) == 1 for trials in reconstructed["trials"].values())
-    assert len(report["suites"]["clutter"]["filtered"]) == 8
+    assert all(suite["filter"] == "svd64" for name, suite in report["suites"].items() if name != "reconstruction")
+    comparison = importlib.import_module("benchmark_clutter").main(
+        ["--grid", "3", "--elements", "4", "--angles", "2", "--frames", "7", "--repeat", "1"]
+    )
+    assert len(comparison["suites"]["clutter"]["filtered"]) == 8
     assert report["suites"]["pipeline"]["results"]["cases"]["two_stage/8"]["trials"]
     assert report["suites"]["dmas"]["frame_chunk"] == 4
+    for method in ("xdoppler", "rc_fmas"):
+        timings = report["suites"]["xdoppler-rc-fmas"]["methods"][method]["trials_ms"]
+        assert len(timings) == 1 and timings[0] > 0

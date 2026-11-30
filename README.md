@@ -6,7 +6,7 @@ Experimental row-column-array ultrasound beamforming in CUDA, with Python bindin
 
 ## Install
 
-The native extension builds for the local NVIDIA GPU. Use Python 3.11 or newer, a CUDA toolkit and uv. The GPU examples use the CUDA 13 CuPy extra.
+Building the native extension requires Python 3.11 or newer, a CUDA toolkit and uv. The reconstruction examples use CuPy for CUDA 13.
 
 ```bash
 uv sync --locked --extra gpu --group dev
@@ -32,18 +32,21 @@ The default is OPW. Power has shape `(nx, nz, ny)` and IQ adds a trailing frame 
 
 For filtered OPW, apply `svd_clutter_filter(iq, rank_start=...)` before `power_doppler`. For filtered XDoppler, `beamform_apertures` returns the separate coherent RC and CR ensembles. Filter them before computing `abs(mean(r * q.conj(), axis=-1))`. The CuPy filters in `rcabeam.gpu_clutter` accept an RC/CR tuple to estimate a shared temporal basis. Rank bounds are zero-based and stop-exclusive.
 
-For repeated acquisitions on the same grid, `rcabeam.gpu.OpwWorkspace` reuses device buffers. Call `pack(rc_gpu, cr_gpu)`, then `reconstruct()` for IQ and read `.power` for power. Copy any output you need to keep across calls. Native callers can supply their own device buffers through the [C API](include/rcabeam.h).
+For repeated acquisitions on the same grid, `rcabeam.gpu.OpwWorkspace` reuses device buffers. Call `pack(rc_device, cr_device)`, then `reconstruct()` for IQ and read `.power` for power. Copy any output you need to keep across calls. Native callers can supply their own device buffers through the [C API](include/rcabeam.h).
 
 ## Examples
 
 | Task | Command |
 |---|---|
-| Benchmark unfiltered reconstruction | `uv run --no-sync examples/benchmark.py` |
-| Compare all suites and save a report | `uv run --no-sync examples/benchmark.py --suite all --rank-start 3 --output results.json` |
+| Benchmark all methods and their approximations | `uv run --no-sync examples/benchmark.py` |
+| Compare SVD and Gram/EVD clutter filters | `uv run --no-sync examples/benchmark_clutter.py` |
+| Compare all beamformer suites and save a report | `uv run --no-sync examples/benchmark.py --output results.json` |
 | View five point targets in napari | `uv run --no-sync examples/visualize.py` |
 | Save filtered St-SW power and weights without opening a window | `uv run --no-sync examples/visualize.py --scene filtered --view st-sw --headless --save maps.npz` |
 | Open saved maps | `uv run --no-sync examples/visualize.py --load maps.npz` |
 | Estimate acquisition storage and throughput | `uv run --no-sync examples/storage_estimate.py` |
+
+The first benchmark table measures unfiltered reconstruction. The filtered comparisons include conventional and two-stage OPW, XDoppler, RC-FMAS, one- and two-plane St-SW versus conventional St-SW, and hybrid versus conventional DMAS. Each timed filtered trial includes transfers and a fresh direct complex64 SVD on the combined RC/CR channels. The default cutoff drops the strongest fifth of temporal modes (40 of 200). Use `--rank-start` to override it. Hybrid DMAS then reconstructs the filtered frames in batches of 128. Use `--dmas-frame-chunk 32` to reduce device memory use.
 
 To open saved maps on a CPU-only machine, sync with `--no-install-project --extra viewer` and run the load command with `PYTHONPATH=src`.
 

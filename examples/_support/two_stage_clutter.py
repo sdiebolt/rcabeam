@@ -1,4 +1,4 @@
-"""Matched EVD64 channel-filtered conventional/two-stage OPW experiment.
+"""Matched SVD64 channel-filtered conventional/two-stage OPW experiment.
 
 Quality uses one mixture-estimated basis and identical filtered GPU channels.
 Timings include fresh basis estimation, filtering, allocation, raw H2D and PD
@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.table import Table
 
 from rcabeam.gpu import OpwWorkspace
-from rcabeam.gpu_clutter import _mean_power, apply_temporal_filter, temporal_basis
+from rcabeam.gpu_clutter import _mean_power, apply_temporal_filter, svd_reference
 from rcabeam.two_stage import TwoStageOpwWorkspace
 
 from .clutter_benchmark import check_sampled_iq, sampled_grid
@@ -116,8 +116,7 @@ def _profiles(actual, reference, grid):
 
 def quality_check(raw, scene, densities, *, rank_start, rank_stop, frame_chunk):
     gpu = tuple(cp.asarray(array) for array in raw)
-    diagnostics = {}
-    values, basis = temporal_basis(gpu, precision="complex64", diagnostics=diagnostics)
+    mixture, values, basis = svd_reference(gpu, rank_start=rank_start, rank_stop=rank_stop, precision="complex64")
     del gpu
     cp.get_default_memory_pool().free_all_blocks()
     cases: dict[str, dict] = {
@@ -129,10 +128,12 @@ def quality_check(raw, scene, densities, *, rank_start, rank_stop, frame_chunk):
     frames = sorted({0, 1, raw[0].shape[-1] // 2, raw[0].shape[-1] - 1})
     blood_energy = None
     for component in ("blood", "tissue", "noise", "mixture"):
-        source = raw if component == "mixture" else scene.channels(component)
-        uploaded = tuple(cp.asarray(array) for array in source)
-        filtered = apply_temporal_filter(uploaded, basis, rank_start=rank_start, rank_stop=rank_stop)
-        del uploaded, source
+        if component == "mixture":
+            filtered = mixture
+        else:
+            uploaded = tuple(map(cp.asarray, scene.channels(component)))
+            filtered = apply_temporal_filter(uploaded, basis, rank_start=rank_start, rank_stop=rank_stop)
+            del uploaded
         reference = _reconstruct(filtered, scene, None, frame_chunk)
         pd_ref = _power(reference)
         ref_energy = float(np.sum(pd_ref) * raw[0].shape[-1])
@@ -182,7 +183,6 @@ def quality_check(raw, scene, densities, *, rank_start, rank_stop, frame_chunk):
         "powers": powers,
         "basis": cp.asnumpy(basis),
         "singular_values": cp.asnumpy(values),
-        "gram_diagnostics": diagnostics,
     }
 
 
@@ -211,7 +211,7 @@ def compare(raw, scene, densities, *, rank_start, rank_stop, frame_chunk, repeat
                     raw,
                     scene,
                     domain="channel",
-                    variant="gram64",
+                    variant="svd64",
                     rank_start=rank_start,
                     rank_stop=rank_stop,
                     density=density,
@@ -255,14 +255,13 @@ def compare(raw, scene, densities, *, rank_start, rank_stop, frame_chunk, repeat
         "cases": records,
         "basis": {"real": checks["basis"].real.tolist(), "imag": checks["basis"].imag.tolist()},
         "singular_values": checks["singular_values"].tolist(),
-        "gram_diagnostics": checks["gram_diagnostics"],
     }
 
 
 def run(*, grid, elements, angles, frames, repeat, rank_start, rank_stop, density, frame_chunk):
     bus = cp.cuda.Device().pci_bus_id
     console = Console()
-    console.print(f"Channel EVD64 + OPW / two-stage | {frames} frames | retain [{rank_start}, {rank_stop})")
+    console.print(f"Channel SVD64 + OPW / two-stage | {frames} frames | retain [{rank_start}, {rank_stop})")
     console.print("Synthetic fixed-position tissue/blood/noise; two-stage is approximate, not validated acquired flow.")
     with monitor_gpu(bus):
         scene = clutter_scene(grid, elements, angles, frames)
@@ -304,7 +303,7 @@ def run(*, grid, elements, angles, frames, repeat, rank_start, rank_stop, densit
         )
     console.print(table)
     console.print(
-        "Errors: full-volume quality checks with one fixed EVD64 mixture basis and identical filtered channels.\n"
+        "Errors: full-volume quality checks with one fixed SVD64 mixture basis and identical filtered channels.\n"
         "B power: relative to conventional filtered blood. T err/B: tissue IQ error / conventional filtered blood norm.\n"
         "Totals include fresh filtering, allocations, transfers and PD; quality/JIT warm-up excluded.\n"
         "Blood spatial profiles are multi-target diagnostics, not isolated PSFs. No acceptance threshold applied."
@@ -324,7 +323,8 @@ def run(*, grid, elements, angles, frames, repeat, rank_start, rank_stop, densit
         "densities": density,
         "frame_chunk": frame_chunk,
         "pci_bus_id": bus,
-        "precision": "complex64 Gram/EVD/projection; float64 PD reduction",
+        "filter": "svd64",
+        "precision": "complex64 direct SVD, float64 PD reduction",
         "math_environment": {name: os.environ.get(name) for name in ("NVIDIA_TF32_OVERRIDE", "CUPY_TF32")},
         "cupy_version": cp.__version__,
         "results": results,

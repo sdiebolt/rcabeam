@@ -101,7 +101,7 @@ def test_blood_statistics_and_slow_tissue_modulation(clutter):
 )
 def test_clutter_benchmark_invalid_arguments(clutter, args):
     with pytest.raises(SystemExit, match="2"):
-        importlib.import_module("benchmark").main(["--suite", "clutter", *args])
+        importlib.import_module("benchmark").main(args)
 
 
 @pytest.mark.parametrize("frames", [16, 200])
