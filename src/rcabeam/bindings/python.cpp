@@ -550,8 +550,9 @@ double ensemble_from_channels(
         check_status(rcabeam_pack_ensemble_device(dr,packed_rc.ptr,ns,nc,na,nt));
         check_status(rcabeam_pack_ensemble_device(dq,packed_cr.ptr,ns,nc,na,nt));
     }
-    // Give OPW longer launches to reduce wave tails; keep nonlinear scratch bounded.
-    size_t limit=method==0 ? 16384:4096;
+    // Cooperative-kernel methods (OPW, XDoppler, RC-FMAS, apertures) get longer
+    // launches to reduce wave tails; keep St-SW scratch bounded and DMAS as tuned.
+    size_t limit=(method==3 || method==4) ? 4096:16384;
     size_t tile=nv<limit ? nv:limit;
     DeviceBuffer<std::complex<float>> workspace(method==4 ? tile*k*k*nt*sizeof(std::complex<float>):0);
     DeviceBuffer<float4> geometry_workspace(2*tile*(nc+na)*sizeof(float4));

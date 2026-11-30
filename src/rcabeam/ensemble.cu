@@ -338,7 +338,12 @@ __device__ float4 load_iq_pair(const float2 *iq, unsigned offset) {
   }
 }
 
-template <int BATCH_FRAMES, int VOXELS_PER_WARP, bool HALF = false>
+// METHOD follows rcabeam_ensemble_device: 0 OPW, 1 XDoppler, 2 RC-FMAS and
+// 5 separate aperture IQ. All four share the same per-configuration channel
+// sums, so they differ only in the per-angle compression (RC-FMAS) and in the
+// epilogue that combines the RC and CR accumulators.
+template <int BATCH_FRAMES, int VOXELS_PER_WARP, bool HALF = false,
+          int METHOD = 0>
 __global__ void
 opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
                 const float4 *tx, const float *starts, float *pd,
@@ -347,6 +352,8 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
   constexpr int OPW_FRAME_COLUMNS = FRAME_LANES / VOXELS_PER_WARP;
   static_assert(VOXELS_PER_WARP > 0 && FRAME_LANES % VOXELS_PER_WARP == 0);
   static_assert(BATCH_FRAMES % (OPW_FRAME_COLUMNS * OPW_VECTOR_FRAMES) == 0);
+  static_assert(METHOD == 0 || METHOD == 1 || METHOD == 2 || METHOD == 5);
+  static_assert(!HALF || METHOD == 0, "FP16 storage is OPW-only");
   constexpr int THREAD_FRAMES = BATCH_FRAMES / OPW_FRAME_COLUMNS;
   constexpr unsigned mask = 0xffffffff;
   int lane = threadIdx.x % FRAME_LANES;
@@ -371,6 +378,9 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
   for (int config = 0; config < 2; ++config) {
     const float2 *iq = config == 0 ? rc : cr;
     for (unsigned angle = 0; angle < na; ++angle) {
+      // RC-FMAS compresses each angle's channel sum before compounding; the
+      // other methods accumulate directly and the compiler drops this array.
+      float2 angle_sum[THREAD_FRAMES] = {};
       for (unsigned base = 0; base < nc; base += OPW_FRAME_COLUMNS) {
         // Each lane prepares one channel/voxel pair. This coalesces descriptor
         // loads and amortizes parameter arithmetic across the frame tile.
@@ -420,7 +430,12 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
                                        fmaf(p.y, b.y - a.y, a.y));
                 float2 v1 = make_float2(fmaf(p.y, b.z - a.z, a.z),
                                        fmaf(p.y, b.w - a.w, a.w));
-                if (config == 0) {
+                if constexpr (METHOD == 2) {
+                  angle_sum[tile * 2] =
+                      complex_mac(phase, v0, angle_sum[tile * 2]);
+                  angle_sum[tile * 2 + 1] =
+                      complex_mac(phase, v1, angle_sum[tile * 2 + 1]);
+                } else if (config == 0) {
                   r[tile * 2] = complex_mac(phase, v0, r[tile * 2]);
                   r[tile * 2 + 1] = complex_mac(phase, v1, r[tile * 2 + 1]);
                 } else {
@@ -434,23 +449,53 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
         // Finish every shared read before any lane overwrites the next group.
         __syncwarp(mask);
       }
+      if constexpr (METHOD == 2) {
+#pragma unroll
+        for (int item = 0; item < THREAD_FRAMES; ++item) {
+          if (config == 0)
+            r[item] = add(r[item], root(angle_sum[item]));
+          else
+            q[item] = add(q[item], root(angle_sum[item]));
+        }
+      }
     }
   }
-  float power = 0;
+  float power = 0, imag = 0;
 #pragma unroll
   for (int item = 0; item < THREAD_FRAMES; ++item) {
     unsigned frame = frame0 + (item / 2) * OPW_FRAME_COLUMNS * 2 + item % 2;
     if (voxel < nv && frame < nt) {
-      float2 value = add(r[item], q[item]);
-      if (signal)
-        signal[static_cast<size_t>(voxel) * nt + frame] = value;
-      power += norm2(value);
+      if constexpr (METHOD == 5) {
+        // Separate apertures, ordered RC then CR; PD stays zero.
+        signal[2 * static_cast<size_t>(voxel) * nt + frame] = r[item];
+        signal[(2 * static_cast<size_t>(voxel) + 1) * nt + frame] = q[item];
+      } else {
+        float2 value =
+            METHOD == 0
+                ? add(r[item], q[item])
+                : mul(r[item], METHOD == 1 ? make_float2(q[item].x, -q[item].y)
+                                           : q[item]);
+        if (signal)
+          signal[static_cast<size_t>(voxel) * nt + frame] = value;
+        power += METHOD == 1 ? value.x : norm2(value);
+        if (METHOD == 1)
+          imag += value.y;
+      }
     }
   }
-  for (int offset = OPW_FRAME_COLUMNS / 2; offset > 0; offset >>= 1)
-    power += __shfl_down_sync(mask, power, offset, OPW_FRAME_COLUMNS);
-  if (column == 0 && voxel < nv)
-    atomicAdd(pd + 2 * static_cast<size_t>(voxel), power / nt);
+  if constexpr (METHOD != 5) {
+    for (int offset = OPW_FRAME_COLUMNS / 2; offset > 0; offset >>= 1) {
+      power += __shfl_down_sync(mask, power, offset, OPW_FRAME_COLUMNS);
+      if (METHOD == 1)
+        imag += __shfl_down_sync(mask, imag, offset, OPW_FRAME_COLUMNS);
+    }
+    if (column == 0 && voxel < nv) {
+      atomicAdd(pd + 2 * static_cast<size_t>(voxel), power / nt);
+      // XDoppler keeps the complex mean; finish() takes its magnitude.
+      if (METHOD == 1)
+        atomicAdd(pd + 2 * static_cast<size_t>(voxel) + 1, imag / nt);
+    }
+  }
 }
 
 constexpr int STSW_FRAMES = 2;
@@ -654,6 +699,58 @@ rcabeam_status rcabeam_pack_ensemble_fp16_device(
   return cudaGetLastError() == cudaSuccess ? RCABEAM_SUCCESS : RCABEAM_ERROR_CUDA;
 }
 
+// Vector loads and 32-bit addressing need even frame counts, aligned packed
+// inputs, and indices that fit uint32. Other layouts use beamform_tiled.
+template <bool HALF>
+static bool cooperative_layout(const void *rc, const void *cr, size_t ns,
+                               size_t nc, size_t na, size_t nt, size_t nv) {
+  constexpr size_t input_alignment = HALF ? alignof(ushort4) : alignof(float4);
+  // Narrow address arithmetic only when the complete packed input fits.
+  return nt % OPW_VECTOR_FRAMES == 0 && nv <= UINT32_MAX &&
+         ns <= UINT32_MAX / nc / na / nt &&
+         reinterpret_cast<std::uintptr_t>(rc) % input_alignment == 0 &&
+         reinterpret_cast<std::uintptr_t>(cr) % input_alignment == 0;
+}
+
+template <bool HALF, int METHOD>
+static rcabeam_status
+launch_cooperative(const void *rc, const void *cr, const float4 *rx,
+                   const float4 *tx, const float *starts, float *pd,
+                   void *signal, size_t ns, size_t nc, size_t na, size_t nt,
+                   size_t nv, float fs) {
+  unsigned blocks = (nv + 128 / FRAME_LANES * OPW_VOXELS_PER_WARP - 1) /
+                    (128 / FRAME_LANES * OPW_VOXELS_PER_WARP);
+  size_t remainder = nt % OPW_BATCH_FRAMES;
+#define COOPERATIVE(B, V, GRID, FIRST)                                         \
+  opw_cooperative<B, V, HALF, METHOD><<<GRID, 128>>>(                          \
+      static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
+      tx, starts, pd, static_cast<float2 *>(signal), ns, nc, na, nt, nv, fs,   \
+      FIRST)
+  if (nt >= OPW_BATCH_FRAMES) {
+    dim3 prefix(blocks, nt / OPW_BATCH_FRAMES);
+    COOPERATIVE(64, OPW_VOXELS_PER_WARP, prefix, 0);
+    if (cudaGetLastError() != cudaSuccess)
+      return RCABEAM_ERROR_CUDA;
+  }
+  if (remainder) {
+    dim3 tail(blocks, 1);
+    size_t first = nt - remainder;
+    if (remainder <= 8) {
+      // Eight voxels per warp give every lane useful work for an 8-frame
+      // tail.
+      constexpr unsigned voxels_per_block = 128 / FRAME_LANES * 8;
+      dim3 short_tail((nv + voxels_per_block - 1) / voxels_per_block, 1);
+      COOPERATIVE(8, 8, short_tail, first);
+    } else if (remainder <= 32) {
+      COOPERATIVE(32, OPW_VOXELS_PER_WARP, tail, first);
+    } else {
+      COOPERATIVE(64, OPW_VOXELS_PER_WARP, tail, first);
+    }
+  }
+#undef COOPERATIVE
+  return RCABEAM_SUCCESS;
+}
+
 template <bool HALF>
 static rcabeam_status ensemble_impl(
     const void *rc, const void *cr, const float *scan, const float *xe,
@@ -689,56 +786,30 @@ static rcabeam_status ensemble_impl(
   beamform_tiled<M, HALF && (M == 0)><<<tiled_grid, 128>>>(                                      \
       static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
       tx, starts, pd, static_cast<float2 *>(signal), ns, nc, na, nt, nv, fs)
-  constexpr size_t input_alignment = HALF ? alignof(ushort4) : alignof(float4);
+  // OPW, XDoppler, RC-FMAS and separate apertures share the cooperative
+  // kernel when the layout allows it. FP16 storage is OPW-only (checked above),
+  // so the other methods always instantiate the FP32 variant.
+#define COOPERATIVE_OR_TILED(M, H)                                             \
+  if (cooperative_layout<H>(rc, cr, ns, nc, na, nt, nv)) {                     \
+    rcabeam_status status = launch_cooperative<H, M>(                          \
+        rc, cr, rx, tx, starts, pd, signal, ns, nc, na, nt, nv, fs);           \
+    if (status != RCABEAM_SUCCESS)                                             \
+      return status;                                                           \
+  } else {                                                                     \
+    TILED(M);                                                                  \
+  }
   switch (method) {
   case 0:
-    // Narrow address arithmetic only when the complete packed input fits.
-    if (nt % OPW_VECTOR_FRAMES == 0 && nv <= UINT32_MAX &&
-        ns <= UINT32_MAX / nc / na / nt &&
-        reinterpret_cast<std::uintptr_t>(rc) % input_alignment == 0 &&
-        reinterpret_cast<std::uintptr_t>(cr) % input_alignment == 0) {
-      unsigned blocks = (nv + 128 / FRAME_LANES * OPW_VOXELS_PER_WARP - 1) /
-                        (128 / FRAME_LANES * OPW_VOXELS_PER_WARP);
-      size_t remainder = nt % OPW_BATCH_FRAMES;
-#define COOPERATIVE(B, V, GRID, FIRST)                                         \
-  opw_cooperative<B, V, HALF><<<GRID, 128>>>(                                    \
-      static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
-      tx, starts, pd, static_cast<float2 *>(signal), ns, nc, na, nt, nv, fs,   \
-      FIRST)
-      if (nt >= OPW_BATCH_FRAMES) {
-        dim3 prefix(blocks, nt / OPW_BATCH_FRAMES);
-        COOPERATIVE(64, OPW_VOXELS_PER_WARP, prefix, 0);
-        if (cudaGetLastError() != cudaSuccess)
-          return RCABEAM_ERROR_CUDA;
-      }
-      if (remainder) {
-        dim3 tail(blocks, 1);
-        size_t first = nt - remainder;
-        if (remainder <= 8) {
-          // Eight voxels per warp give every lane useful work for an 8-frame
-          // tail.
-          constexpr unsigned voxels_per_block = 128 / FRAME_LANES * 8;
-          dim3 short_tail((nv + voxels_per_block - 1) / voxels_per_block, 1);
-          COOPERATIVE(8, 8, short_tail, first);
-        } else if (remainder <= 32) {
-          COOPERATIVE(32, OPW_VOXELS_PER_WARP, tail, first);
-        } else {
-          COOPERATIVE(64, OPW_VOXELS_PER_WARP, tail, first);
-        }
-      }
-#undef COOPERATIVE
-    } else {
-      TILED(0);
-    }
+    COOPERATIVE_OR_TILED(0, HALF);
     break;
   case 5:
-    TILED(5);
+    COOPERATIVE_OR_TILED(5, false);
     break;
   case 1:
-    TILED(1);
+    COOPERATIVE_OR_TILED(1, false);
     break;
   case 2:
-    TILED(2);
+    COOPERATIVE_OR_TILED(2, false);
     break;
   case 3:
     dmas_batched<<<grid, 128>>>(
@@ -764,6 +835,7 @@ static rcabeam_status ensemble_impl(
     break;
   }
   }
+#undef COOPERATIVE_OR_TILED
 #undef TILED
   if (cudaGetLastError() != cudaSuccess)
     return RCABEAM_ERROR_CUDA;

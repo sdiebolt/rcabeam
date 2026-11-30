@@ -3,8 +3,9 @@
 import numpy as np
 import pytest
 
-from rcabeam import RCAGeometry, beamform_ensemble, ensemble_pd_from_channels, simulate_point
+from rcabeam import RCAGeometry, beamform_apertures, beamform_ensemble, ensemble_pd_from_channels, simulate_point
 from rcabeam.dmas import dmas_ccf_acf_core
+from rcabeam.fmas import signed_sqrt
 from rcabeam.sim import delay_rca_channel_data
 from rcabeam.stsw import st_sw_pd
 
@@ -67,7 +68,7 @@ def test_stsw_tile_boundary(k) -> None:
 
 @pytest.mark.parametrize("frames", [3, 4])
 def test_opw_tile_boundary(frames: int) -> None:
-    """OPW IQ and power agree with NumPy across the larger geometry tile boundary."""
+    """OPW, XDoppler and RC-FMAS agree with NumPy across the larger geometry tile boundary."""
     el = np.array([-0.05e-3, 0.05e-3])
     geom = RCAGeometry(x_el=el, y_el=el, fs=20e6, f_demod=15e6, fnumber=1)
     grid = (np.zeros(1), np.array([8e-3]), np.linspace(-1e-3, 1e-3, 16385))
@@ -75,17 +76,33 @@ def test_opw_tile_boundary(frames: int) -> None:
     rng = np.random.default_rng(7)
     r = (rng.normal(size=(368, 2, 4, frames)) + 1j * rng.normal(size=(368, 2, 4, frames))).astype(np.complex64)
     q = (rng.normal(size=r.shape) + 1j * rng.normal(size=r.shape)).astype(np.complex64)
-    expected_frames = []
+    per_angle_r, per_angle_q = [], []
     for frame in range(frames):
         _, ar, _ = delay_rca_channel_data(r[..., frame], angles, 2e-6, grid, geom, "RC", use_cuda=False)
         _, aq, _ = delay_rca_channel_data(q[..., frame], angles, 2e-6, grid, geom, "CR", use_cuda=False)
-        expected_frames.append(ar.sum(axis=-1) + aq.sum(axis=-1))
-    expected = np.stack(expected_frames, axis=-1)
+        per_angle_r.append(ar)
+        per_angle_q.append(aq)
+    ar, aq = np.stack(per_angle_r, axis=-1), np.stack(per_angle_q, axis=-1)
+    expected = ar.sum(axis=-2) + aq.sum(axis=-2)
     actual = beamform_ensemble(r, q, angles, 2e-6, grid, geom)
     np.testing.assert_allclose(actual, expected, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(
         ensemble_pd_from_channels(r, q, angles, 2e-6, grid, geom),
         np.mean(np.abs(expected) ** 2, axis=-1),
+        rtol=1e-3,
+        atol=1e-3,
+    )
+    xdoppler = ar.sum(axis=-2) * np.conj(aq.sum(axis=-2))
+    fmas = signed_sqrt(ar).sum(axis=-2) * signed_sqrt(aq).sum(axis=-2)
+    np.testing.assert_allclose(
+        ensemble_pd_from_channels(r, q, angles, 2e-6, grid, geom, method="xdoppler"),
+        np.abs(xdoppler.mean(axis=-1)),
+        rtol=1e-3,
+        atol=1e-3,
+    )
+    np.testing.assert_allclose(
+        ensemble_pd_from_channels(r, q, angles, 2e-6, grid, geom, method="rc_fmas"),
+        np.mean(np.abs(fmas) ** 2, axis=-1),
         rtol=1e-3,
         atol=1e-3,
     )
@@ -117,6 +134,55 @@ def test_opw_cooperative_tails(frames: int, channels: int) -> None:
         np.mean(np.abs(expected) ** 2, axis=-1),
         rtol=5e-4,
         atol=5e-4,
+    )
+
+
+@pytest.mark.parametrize("frames", [2, 3, 8, 24, 64, 66, 72, 200])
+@pytest.mark.parametrize("channels", [1, 17])
+def test_cooperative_tails_nonlinear(frames: int, channels: int) -> None:
+    """XDoppler, RC-FMAS and aperture IQ match NumPy on every cooperative tail path.
+
+    Even frame counts take the cooperative kernel (8-, 32- and 64-frame tails and
+    64-frame prefixes); three frames keep the scalar tiled fallback. The 2 x 5
+    lateral grid exercises the patch traversal of power-only reductions.
+    """
+    el = np.array([0.001]) if channels == 1 else np.linspace(-0.006, 0.001, channels)
+    geom = RCAGeometry(x_el=el, y_el=el, fs=1e6, f_demod=0.1e6, fnumber=1)
+    grid = (np.array([-0.001, 0.0005]), np.array([0.007]), np.linspace(-0.001, 0.001, 5))
+    angles = np.array([-0.08, 0.02, 0.09])
+    starts = np.array([1e-6, 2e-6, 3e-6])
+    rng = np.random.default_rng(23)
+    r = (rng.normal(size=(16, channels, 3, frames)) + 1j * rng.normal(size=(16, channels, 3, frames))).astype(
+        np.complex64
+    )
+    q = (rng.normal(size=r.shape) + 1j * rng.normal(size=r.shape)).astype(np.complex64)
+    per_angle_r, per_angle_q = [], []
+    for frame in range(frames):
+        _, ar, _ = delay_rca_channel_data(r[..., frame], angles, starts, grid, geom, "RC", use_cuda=False)
+        _, aq, _ = delay_rca_channel_data(q[..., frame], angles, starts, grid, geom, "CR", use_cuda=False)
+        per_angle_r.append(ar)
+        per_angle_q.append(aq)
+    ar, aq = np.stack(per_angle_r, axis=-1), np.stack(per_angle_q, axis=-1)  # (nx, nz, ny, angles, frames)
+    rc_sum, cr_sum = ar.sum(axis=-2), aq.sum(axis=-2)
+    xdoppler = rc_sum * np.conj(cr_sum)
+    fmas = signed_sqrt(ar).sum(axis=-2) * signed_sqrt(aq).sum(axis=-2)
+    tolerance = {"rtol": 5e-4, "atol": 5e-4}
+    actual_r, actual_q = beamform_apertures(r, q, angles, starts, grid, geom)
+    np.testing.assert_allclose(actual_r, rc_sum, **tolerance)
+    np.testing.assert_allclose(actual_q, cr_sum, **tolerance)
+    np.testing.assert_allclose(
+        beamform_ensemble(r, q, angles, starts, grid, geom, method="xdoppler"), xdoppler, **tolerance
+    )
+    np.testing.assert_allclose(beamform_ensemble(r, q, angles, starts, grid, geom, method="rc_fmas"), fmas, **tolerance)
+    np.testing.assert_allclose(
+        ensemble_pd_from_channels(r, q, angles, starts, grid, geom, method="xdoppler"),
+        np.abs(xdoppler.mean(axis=-1)),
+        **tolerance,
+    )
+    np.testing.assert_allclose(
+        ensemble_pd_from_channels(r, q, angles, starts, grid, geom, method="rc_fmas"),
+        np.mean(np.abs(fmas) ** 2, axis=-1),
+        **tolerance,
     )
 
 

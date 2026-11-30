@@ -88,7 +88,7 @@ def _run(
     nv, nt = len(scan), rc.shape[-1]
     # Reorder only power scans to avoid scattering a full IQ ensemble on the host.
     shape = (len(grid[0]), len(grid[1]), len(grid[2]))
-    order = opw_voxel_order(shape) if method == "opw" and not return_signal else None
+    order = opw_voxel_order(shape) if method in ("opw", "xdoppler", "rc_fmas") and not return_signal else None
     if order is not None:
         scan = np.ascontiguousarray(scan[order])
     pd = np.empty((nv, 2), dtype=np.float32)
