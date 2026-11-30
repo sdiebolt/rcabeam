@@ -615,6 +615,28 @@ void pack_opw_channels(
     check_cuda(cudaStreamSynchronize(nullptr));
 }
 
+void pack_opw_channels_int16(
+    nb::ndarray<const int16_t, nb::ndim<5>, nb::c_contig> rc,
+    nb::ndarray<const int16_t, nb::ndim<5>, nb::c_contig> cr,
+    nb::ndarray<unsigned char, nb::ndim<1>, nb::c_contig> packed_rc,
+    nb::ndarray<unsigned char, nb::ndim<1>, nb::c_contig> packed_cr
+) {
+    size_t ns=rc.shape(0), nc=rc.shape(1), na=rc.shape(2), nt=rc.shape(3);
+    if (!ns || !nc || !na || !nt || rc.shape(4)!=2 || ns>SIZE_MAX/nc/na/nt/16)
+        throw std::invalid_argument("invalid channel dimensions");
+    for (size_t axis=0; axis<5; ++axis)
+        if (rc.shape(axis)!=cr.shape(axis)) throw std::invalid_argument("RC/CR shapes must match");
+    size_t bytes=ns*nc*na*nt*sizeof(std::complex<float>);
+    if (packed_rc.nbytes()!=bytes || packed_cr.nbytes()!=bytes)
+        throw std::invalid_argument("invalid packed buffer sizes");
+    int device; check_cuda(cudaGetDevice(&device));
+    require_current_device(rc,device); require_current_device(cr,device);
+    require_current_device(packed_rc,device); require_current_device(packed_cr,device);
+    check_status(rcabeam_pack_ensemble_int16_device(rc.data(),packed_rc.data(),ns,nc,na,nt));
+    check_status(rcabeam_pack_ensemble_int16_device(cr.data(),packed_cr.data(),ns,nc,na,nt));
+    check_cuda(cudaStreamSynchronize(nullptr));
+}
+
 void opw_from_packed(
     nb::ndarray<const unsigned char, nb::ndim<1>, nb::c_contig> rc,
     nb::ndarray<const unsigned char, nb::ndim<1>, nb::c_contig> cr,
@@ -659,6 +681,8 @@ NB_MODULE(_cuda_impl, m) {
     m.def("pack_opw_channels", &pack_opw_channels, nb::call_guard<nb::gil_scoped_release>(),
         "rc"_a.noconvert(), "cr"_a.noconvert(), "packed_rc"_a.noconvert(), "packed_cr"_a.noconvert(),
         "range_error"_a.noconvert(), "half_storage"_a);
+    m.def("pack_opw_channels_int16", &pack_opw_channels_int16, nb::call_guard<nb::gil_scoped_release>(),
+        "rc"_a.noconvert(), "cr"_a.noconvert(), "packed_rc"_a.noconvert(), "packed_cr"_a.noconvert());
     m.def("opw_from_packed", &opw_from_packed, nb::call_guard<nb::gil_scoped_release>(),
         "rc"_a.noconvert(), "cr"_a.noconvert(), "scan"_a.noconvert(), "xe"_a.noconvert(), "ye"_a.noconvert(),
         "angles"_a.noconvert(), "starts"_a.noconvert(), "pd"_a.noconvert(), "signal"_a.noconvert(),

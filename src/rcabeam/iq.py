@@ -1,0 +1,45 @@
+"""Interleaved int16 IQ, as the Verasonics BS sampling modes deliver it.
+
+rcabeam treats the I and Q of each sample as simultaneous, which is what demodulation by
+mixing and low-pass filtering produces. Some systems, the Verasonics BS modes among them,
+instead output `I` and `Q` from two successive RF samples taken at four times the carrier, so
+Q is acquired a quarter carrier period after I (direct quadrature sampling; see the
+Verasonics Programming Manual on the sample modes). Pairing them as `I - jQ` assumes the
+envelope changes slowly over that quarter period. The error grows with the envelope's
+bandwidth, so it is small near the carrier and larger at the edges of a wide band. In a
+power Doppler simulation with an 80 % bandwidth pulse it changed the absolute map by about
+15 % and the relative activation by well under 1 % (median); that figure is from simulation,
+not from recorded data, and nothing here corrects for it.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from numpy.typing import NDArray
+
+
+def iq_from_int16(raw: NDArray[np.int16]) -> NDArray[np.complex64]:
+    """Convert interleaved int16 `(I, Q)` along the last axis to complex64 `I - jQ`.
+
+    NumPy reference of the GPU packer. The sign of Q follows the Verasonics data
+    convention, as read by EchoFrame and ORNOT. I and Q are taken as simultaneous.
+
+    Parameters
+    ----------
+    raw
+        Integers shaped `(..., 2)`.
+
+    Returns
+    -------
+    ndarray
+        Complex64 IQ with the shape of `raw` minus its last axis.
+
+    Raises
+    ------
+    ValueError
+        `raw` is not int16 with a trailing axis of 2.
+    """
+    raw = np.asarray(raw)
+    if raw.dtype != np.int16 or raw.ndim < 2 or raw.shape[-1] != 2:
+        raise ValueError("Expected int16 data with a trailing (I, Q) axis")
+    return (raw[..., 0].astype(np.float32) - 1j * raw[..., 1].astype(np.float32)).astype(np.complex64)

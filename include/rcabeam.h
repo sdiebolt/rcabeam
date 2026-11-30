@@ -184,6 +184,12 @@ rcabeam_status rcabeam_dmas_ccf_acf_from_channels_device(
 /* Convert (samples, channels, angles, frames) to (channels, angles, samples, frames). */
 rcabeam_status rcabeam_pack_ensemble_device(const void* source, void* target, size_t ns, size_t nc, size_t na, size_t nt);
 
+/* Like rcabeam_pack_ensemble_device, from interleaved int16 (samples, channels, angles,
+ * frames, 2) holding (I, Q) as the Verasonics BS modes deliver them. Writes I - jQ, taking I
+ * and Q as simultaneous (see the int16 note in the README). */
+rcabeam_status rcabeam_pack_ensemble_int16_device(const void* source, void* target, size_t ns, size_t nc, size_t na,
+                                                  size_t nt);
+
 /* Packed frame-inner complex64 channels (channels, angles, samples, frames).
  * method: 0 OPW, 1 XDoppler, 2 RC-FMAS, 3 DMAS-CCF-ACF, 4 St-SW, 5 separate aperture IQ.
  * pd: 2*n_voxels floats; result is in the even entries after completion.

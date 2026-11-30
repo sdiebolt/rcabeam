@@ -198,6 +198,21 @@ __global__ void pack(const float2 *source, float2 *target, size_t ns, size_t nc,
   target[i] = source[((s * nc + ch) * na + a) * nt + t];
 }
 
+// Interleaved int16 (I, Q) to complex64 I - jQ, the Verasonics convention, in
+// the packed layout. I and Q are taken as simultaneous.
+__global__ void pack_int16(const int16_t *source, float2 *target, size_t ns,
+                           size_t nc, size_t na, size_t nt) {
+  size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (i >= ns * nc * na * nt)
+    return;
+  size_t t = i % nt, s = (i / nt) % ns, a = (i / nt / ns) % na,
+         ch = i / nt / ns / na;
+  size_t stride = nc * na * nt, rest = (ch * na + a) * nt + t;
+  size_t pair = 2 * (s * stride + rest);
+  target[i] = make_float2(static_cast<float>(source[pair]),
+                          -static_cast<float>(source[pair + 1]));
+}
+
 __global__ void pack_half(const float2 *source, __half2 *target, int *range_error,
                           size_t ns, size_t nc, size_t na, size_t nt) {
   size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
@@ -785,6 +800,20 @@ rcabeam_status rcabeam_pack_ensemble_fp16_device(
   pack_half<<<(ns * nc * na * nt + 255) / 256, 256>>>(
       static_cast<const float2 *>(source), static_cast<__half2 *>(target),
       range_error, ns, nc, na, nt);
+  return cudaGetLastError() == cudaSuccess ? RCABEAM_SUCCESS : RCABEAM_ERROR_CUDA;
+}
+
+rcabeam_status rcabeam_pack_ensemble_int16_device(
+    const void *source, void *target, size_t ns, size_t nc, size_t na,
+    size_t nt) {
+  if (!source || !target || !ns || !nc || !na || !nt ||
+      ns > SIZE_MAX / nc / na / nt / 2 ||
+      reinterpret_cast<std::uintptr_t>(source) % alignof(int16_t) != 0 ||
+      reinterpret_cast<std::uintptr_t>(target) % alignof(float2) != 0)
+    return RCABEAM_ERROR_ARGUMENT;
+  pack_int16<<<(ns * nc * na * nt + 255) / 256, 256>>>(
+      static_cast<const int16_t *>(source), static_cast<float2 *>(target), ns,
+      nc, na, nt);
   return cudaGetLastError() == cudaSuccess ? RCABEAM_SUCCESS : RCABEAM_ERROR_CUDA;
 }
 

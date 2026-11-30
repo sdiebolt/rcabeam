@@ -167,6 +167,48 @@ class OpwWorkspace:
             pack_opw_channels(rc, cr, self._rc, self._cr, self._range_error, self._half)
             self._ready = True
 
+    def pack_int16(self, rc: cp.ndarray, cr: cp.ndarray) -> None:
+        """Synchronously convert interleaved int16 (I, Q) into the packed buffers.
+
+        Writes `I - jQ`, the Verasonics convention, so int16 acquisitions can be copied to
+        the GPU at half the size of complex64 and converted there. I and Q are taken as
+        simultaneous; see `rcabeam.iq` for the Verasonics caveat.
+
+        Parameters
+        ----------
+        rc, cr
+            Contiguous int16 CuPy arrays shaped `(samples, channels, angles, frames, 2)` with
+            `(I, Q)` on the last axis, on the construction device. Producer work must be
+            complete/ordered on the default stream.
+
+        Raises
+        ------
+        ValueError
+            Inputs, device/stream or storage are invalid. Reconstruction remains disabled
+            after any failed pack.
+        """
+        from rcabeam._cuda_impl import pack_opw_channels_int16
+
+        with self._lock:
+            self._ready = False
+            self._has_output = False
+            self._check_context()
+            if self._half:
+                raise ValueError("int16 input requires float32 IQ storage")
+            for data in (rc, cr):
+                if (
+                    not isinstance(data, cp.ndarray)
+                    or data.shape != (*self._channel_shape, 2)
+                    or data.dtype != cp.int16
+                ):
+                    raise ValueError(
+                        "Inputs must be matching int16 CUDA arrays shaped (samples, channels, angles, frames, 2)"
+                    )
+                if not data.flags.c_contiguous or data.device.id != self._device:
+                    raise ValueError("Inputs must be contiguous and on the workspace device")
+            pack_opw_channels_int16(rc, cr, self._rc, self._cr)
+            self._ready = True
+
     def reconstruct(self) -> cp.ndarray:
         """Reconstruct packed IQ without allocation, raw H2D or output D2H.
 
