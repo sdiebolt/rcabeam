@@ -15,36 +15,13 @@ def report_module(monkeypatch):
     return importlib.import_module("_support.report")
 
 
-def _trial(total, upload=10.0, **extra):
-    return {"total_ms": total, "upload_ms": upload, **extra}
-
-
 def _suites(scale=1.0):
-    case = lambda totals, **kw: {  # noqa: E731
-        "trials": [{"total_ms": t * scale, "stages_ms": {"raw_h2d_ms": 20, "clutter_ms": 300}} for t in totals],
-        "quality": {"mixture": {"pd_relative_l2": kw.get("pd", 0.0)}, "blood": {"iq_relative_l2": kw.get("iq")}},
-        "samples_per_wavelength": kw.get("density"),
+    case = lambda totals: {  # noqa: E731
+        "trials": [{"total_ms": t * scale, "stages_ms": {"raw_h2d_ms": 20, "clutter_ms": 300}} for t in totals]
     }
     stages = {"upload_ms": [20, 22, 21], "filter_ms": [300, 310, 305]}
     return {
-        "reconstruction": {
-            "trials": {
-                "xdoppler": [_trial(500 * scale)],
-                "opw": [_trial(900 * scale), _trial(1000 * scale), _trial(950 * scale, upload=12.0)],
-                "two_stage": [_trial(1000 * scale)],
-            },
-            "best_trials": {"matrix": {"total_ms": 3800.0, "upload_ms": 170.0}},
-            "two_stage_pd_relative_l2": 0.077,
-        },
-        "pipeline": {
-            "results": {
-                "cases": {
-                    "two_stage/8": case([1400], pd=0.067, iq=0.226, density=8),
-                    "conventional": case([1300, 1500, 1400]),
-                    "two_stage/16": {"skipped": "insufficient GPU memory", "samples_per_wavelength": 16},
-                }
-            }
-        },
+        "pipeline": {"results": {"cases": {"conventional": case([1300, 1500, 1400])}}},
         "xdoppler-rc-fmas": {"methods": {"rc_fmas": {"trials_ms": [1500], "stages_ms": stages}}},
         "st-sw": {
             "methods": {
@@ -66,44 +43,26 @@ def _suites(scale=1.0):
     }
 
 
-def test_rows_cover_every_method_in_a_stable_order(report_module):
-    rows = report_module.rows_from_suites(_suites())
-    unfiltered = [r.method for r in rows if r.table == "unfiltered"]
-    filtered = [r.method for r in rows if r.table == "filtered"]
-    assert unfiltered == ["OPW", "Two-stage OPW", "XDoppler", "mach FPM reference"]
-    assert filtered[0] == "OPW"
-    assert set(filtered) == {
-        "OPW",
-        "Two-stage OPW 8/λ",
-        "Two-stage OPW 16/λ",
-        "RC-FMAS",
-        "St-SW",
-        "St-SW one-plane",
-        "DMAS-CCF-ACF",
-        "DMAS hybrid",
-    }
+def test_one_row_per_method_in_a_stable_order(report_module):
+    methods = [r.method for r in report_module.rows_from_suites(_suites())]
+    assert methods == ["OPW", "RC-FMAS", "St-SW", "St-SW one-plane", "DMAS-CCF-ACF", "DMAS hybrid"]
 
 
 def test_row_statistics_and_errors(report_module):
     rows = {row.key: row for row in report_module.rows_from_suites(_suites())}
-    opw = rows["unfiltered/OPW"]
-    assert opw.median_ms == 950 and (min(opw.samples_ms), max(opw.samples_ms)) == (900, 1000)
-    assert opw.upload_ms == 10.0 and opw.compute_ms == 940.0
-    assert rows["unfiltered/Two-stage OPW"].error == 0.077
-    assert (
-        rows["filtered/Two-stage OPW 8/λ"].filter_ms == 300
-        and "blood IQ 22.6%" in rows["filtered/Two-stage OPW 8/λ"].notes
-    )
-    hybrid = rows["filtered/DMAS hybrid"]
-    assert hybrid.error == 0.109 and hybrid.error_label == "response" and "chunk 128" in hybrid.notes
+    opw = rows["OPW"]
+    assert opw.median_ms == 1400 and (min(opw.samples_ms), max(opw.samples_ms)) == (1300, 1500)
+    assert opw.upload_ms == 20 and opw.filter_ms == 300 and opw.compute_ms == 1080 and opw.error == 0.0
+    hybrid = rows["DMAS hybrid"]
+    assert hybrid.error == 0.109 and hybrid.error_label == "response"
     assert hybrid.upload_ms == 21 and hybrid.filter_ms == 305
-    assert "weights 37.0%" in rows["filtered/St-SW one-plane"].notes
-    assert rows["filtered/RC-FMAS"].error is None
+    assert rows["RC-FMAS"].error is None
 
 
-def test_skipped_cases_are_reported_not_dropped(report_module):
-    skipped = next(r for r in report_module.rows_from_suites(_suites()) if r.method == "Two-stage OPW 16/λ")
-    assert skipped.status == "skipped" and "memory" in skipped.reason and skipped.median_ms is None
+def test_failed_cases_are_reported_not_dropped(report_module):
+    suites = {"pipeline": {"results": {"cases": {"conventional": {"skipped": "insufficient GPU memory"}}}}}
+    (row,) = report_module.rows_from_suites(suites)
+    assert row.method == "OPW" and row.status == "skipped" and "memory" in row.reason and row.median_ms is None
 
 
 def test_unrecognised_suites_produce_no_rows(report_module):
@@ -128,7 +87,7 @@ def _report(report_module, scale=1.0, **env):
             rank_stop=200,
             grid_shape="80 x 157 x 80",
         ),
-        "targets": {"frames": 200, "prf_hz": 500, "reconstruction_only_ms": 400, "complete_pipeline_ms": 400},
+        "targets": {"frames": 200, "prf_hz": 500, "budget_ms": 400},
         "rows": [{**vars(row), "key": row.key} for row in report_module.rows_from_suites(suites)],
         "suites": suites,
     }
@@ -140,23 +99,20 @@ def _render(report_module, report):
     return output.getvalue()
 
 
-def test_render_shows_environment_budget_and_errors(report_module):
+def test_render_shows_one_table_with_environment_and_errors(report_module):
     text = _render(report_module, _report(report_module))
     assert "Test GPU" in text and "commit abc1234" in text
-    assert "Unfiltered reconstruction" in text and "Channel-filtered reconstruction" in text
-    assert "950 (900-1,000)" in text
-    assert "✗ 2.4x" in text  # 950 ms against the 400 ms budget.
-    assert "10.9%" in text and "7.7%" in text and "ref" in text
-    assert "DMAS hybrid: chunk 128" in text and "St-SW one-plane: weights 37.0%" in text
-    assert "weighted power (St-SW)" in text and "response (DMAS)" in text
-    assert "skipped: insufficient GPU memory" in text
-    assert "{" not in text and "nan" not in text.lower()
+    assert text.count("Full pipeline with SVD channel filtering") == 1 and "Unfiltered" not in text
+    assert "1,400 (1,300-1,500)" in text
+    assert "10.9%" in text and "ref" in text and "Target: 200 frames per 400 ms" in text
+    assert "response (DMAS)" in text and "weighted power (St-SW)" in text
+    assert "{" not in text and "nan" not in text.lower() and "Two-stage" not in text
 
 
 def test_render_survives_narrow_terminals(report_module):
     output = io.StringIO()
     report_module.render(Console(file=output, width=80, color_system=None), _report(report_module))
-    assert "950 (900-1,000)" in output.getvalue()  # Numbers are never truncated; method names wrap instead.
+    assert "1,400 (1,300-1,500)" in output.getvalue()  # Numbers are never truncated; method names wrap instead.
 
 
 def test_warnings_flag_throttling_foreign_processes_and_dirty_trees(report_module):

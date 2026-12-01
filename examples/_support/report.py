@@ -16,20 +16,10 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-SCHEMA_VERSION = 2
-BUDGET_MS = 400.0
+SCHEMA_VERSION = 3
 # Warn when the median SM clock under load is this far below the GPU's maximum.
 CLOCK_WARNING_FRACTION = 0.85
-UNFILTERED, FILTERED = "unfiltered", "filtered"
 
-RECONSTRUCTION_LABELS = {
-    "opw": "OPW",
-    "two_stage": "Two-stage OPW",
-    "xdoppler": "XDoppler",
-    "rc_fmas": "RC-FMAS",
-    "st_sw": "St-SW",
-    "dmas": "DMAS-CCF-ACF",
-}
 APPROXIMATION_LABELS = {
     "xdoppler-rc-fmas": {"xdoppler": "XDoppler", "rc_fmas": "RC-FMAS"},
     "st-sw": {"conventional": "St-SW", "one_plane": "St-SW one-plane", "two_planes": "St-SW two-plane"},
@@ -40,22 +30,20 @@ APPROXIMATION_ERROR = {"st-sw": "weighted_power", "dmas": "response"}
 
 @dataclass
 class Row:
-    """One method in one table, from repeated trials of the same workload."""
+    """One method's full pipeline (upload, SVD channel filter, beamforming), from repeated trials."""
 
-    table: str
     method: str
     samples_ms: list[float]
     upload_ms: float | None = None
     filter_ms: float | None = None
     error: float | None = None
     error_label: str | None = None
-    notes: str = ""
     status: str = "ok"
     reason: str | None = None
 
     @property
     def key(self) -> str:
-        return f"{self.table}/{self.method}"
+        return self.method
 
     @property
     def median_ms(self) -> float | None:
@@ -63,7 +51,7 @@ class Row:
 
     @property
     def compute_ms(self) -> float | None:
-        """Everything but upload and filtering: allocation, beamforming, reduction, download."""
+        """Everything but upload and filtering: allocation, beamforming, reduction and download."""
         if self.median_ms is None:
             return None
         return max(self.median_ms - (self.upload_ms or 0.0) - (self.filter_ms or 0.0), 0.0)
@@ -74,72 +62,32 @@ def _median(values):
     return median(values) if values else None
 
 
-def _failed(table, method, record):
+def _failed(method, record):
     status = "skipped" if "skipped" in record else "failed"
-    return Row(table, method, [], status=status, reason=str(record.get(status)))
-
-
-def _reconstruction_rows(suite):
-    rows, trials = [], suite.get("trials", {})
-    for method, label in RECONSTRUCTION_LABELS.items():
-        runs = trials.get(method)
-        if not runs:
-            continue
-        error = suite.get("two_stage_pd_relative_l2") if method == "two_stage" else None
-        notes = {"st_sw": "2 interleaved subsets", "dmas": "signed response, not power"}.get(method, "")
-        rows.append(
-            Row(
-                UNFILTERED,
-                label,
-                [run["total_ms"] for run in runs],
-                upload_ms=_median(run.get("upload_ms") for run in runs),
-                error=error,
-                error_label="PD" if error is not None else None,
-                notes=notes,
-            )
-        )
-    matrix = suite.get("best_trials", {}).get("matrix")
-    if matrix and "total_ms" in matrix:
-        rows.append(
-            Row(
-                UNFILTERED,
-                "mach FPM reference",
-                [matrix["total_ms"]],
-                upload_ms=matrix.get("upload_ms"),
-                notes="different acquisition and grid",
-            )
-        )
-    return rows
+    return Row(method, [], status=status, reason=str(record.get(status)))
 
 
 def _pipeline_rows(suite):
-    rows = []
-    for key, record in suite.get("results", {}).get("cases", {}).items():
-        density = record.get("samples_per_wavelength")
-        label = "OPW" if key == "conventional" else f"Two-stage OPW {density:g}/λ"
-        if "skipped" in record or "failed" in record:
-            rows.append(_failed(FILTERED, label, record))
-            continue
-        trials = record.get("trials", [])
-        if not trials:
-            continue
-        stages = [t.get("stages_ms", {}) for t in trials]
-        quality = record.get("quality", {})
-        error = quality.get("mixture", {}).get("pd_relative_l2")
-        blood = quality.get("blood", {}).get("iq_relative_l2")
-        rows.append(
-            Row(
-                FILTERED,
-                label,
-                [t["total_ms"] for t in trials],
-                upload_ms=_median(s.get("raw_h2d_ms") for s in stages),
-                filter_ms=_median(s.get("clutter_ms") for s in stages),
-                error=error,
-                error_label="PD",
-                notes=f"blood IQ {blood:.1%}" if blood is not None and key != "conventional" else "",
-            )
+    """Conventional OPW from the pipeline suite; other cases are not benchmarked here."""
+    record = suite.get("results", {}).get("cases", {}).get("conventional")
+    if not record:
+        return []
+    if "skipped" in record or "failed" in record:
+        return [_failed("OPW", record)]
+    trials = record.get("trials", [])
+    if not trials:
+        return []
+    stages = [t.get("stages_ms", {}) for t in trials]
+    return [
+        Row(
+            "OPW",
+            [t["total_ms"] for t in trials],
+            upload_ms=_median(s.get("raw_h2d_ms") for s in stages),
+            filter_ms=_median(s.get("clutter_ms") for s in stages),
+            error=0.0,
+            error_label="PD",
         )
-    return rows
+    ]
 
 
 def _approximation_rows(family, suite):
@@ -150,23 +98,15 @@ def _approximation_rows(family, suite):
             continue
         stages = record.get("stages_ms", {})
         errors = record.get("relative_l2") or {}
-        reference = name == "conventional"
         error_name = APPROXIMATION_ERROR.get(family)
-        notes = []
-        if family == "st-sw" and not reference and errors.get("weights") is not None:
-            notes.append(f"weights {errors['weights']:.1%}")
-        if family == "dmas" and not reference and suite.get("frame_chunk"):
-            notes.append(f"chunk {suite['frame_chunk']}")
         rows.append(
             Row(
-                FILTERED,
                 label,
                 list(record.get("trials_ms", [])),
                 upload_ms=_median(stages.get("upload_ms", [])),
                 filter_ms=_median(stages.get("filter_ms", [])),
                 error=errors.get(error_name) if error_name else None,
                 error_label=error_name.replace("_", " ") if error_name else None,
-                notes=", ".join(notes),
             )
         )
     return rows
@@ -175,15 +115,13 @@ def _approximation_rows(family, suite):
 def rows_from_suites(suites):
     """Flatten suite diagnostics into rows; suites that are absent or unrecognised are skipped."""
     rows = []
-    if isinstance(suites.get("reconstruction"), dict):
-        rows += _reconstruction_rows(suites["reconstruction"])
     if isinstance(suites.get("pipeline"), dict):
         rows += _pipeline_rows(suites["pipeline"])
     for family in APPROXIMATION_LABELS:
         if isinstance(suites.get(family), dict):
             rows += _approximation_rows(family, suites[family])
-    # Conventional OPW comes first in the filtered table, then the rest in suite order.
-    return sorted(rows, key=lambda row: (row.table != UNFILTERED, row.table == FILTERED and row.method != "OPW"))
+    # Conventional OPW comes first, then the rest in suite order.
+    return sorted(rows, key=lambda row: row.method != "OPW")
 
 
 def _nvidia_smi(*query):
@@ -243,7 +181,7 @@ def environment():
     import os
 
     env["foreign_gpu_processes"] = [
-        f"{name} ({memory} MiB)"
+        f"{Path(name.split()[0]).name} ({memory} MiB)"  # Process names can be whole command lines.
         for pid, name, memory in _nvidia_smi("--query-compute-apps=pid,process_name,used_memory")
         if pid != str(os.getpid())
     ]
@@ -317,13 +255,6 @@ def _percent(value):
     return "—" if value is None else f"{value:.1%}"
 
 
-def _budget(value):
-    if value is None:
-        return "—"
-    mark = "✓" if value <= BUDGET_MS else "✗"
-    return f"{mark} {value / BUDGET_MS:.1f}x"
-
-
 ERROR_METRICS = {"PD": "power Doppler", "weighted power": "weighted power (St-SW)", "response": "response (DMAS)"}
 
 
@@ -333,43 +264,21 @@ def _error_cell(row):
     return "ref" if row.error == 0 else _percent(row.error)
 
 
-def _table(title, rows):
-    """One compact table; long notes go to ``_footnotes`` so the layout survives narrow terminals."""
-    filtered = any(row.filter_ms is not None for row in rows)
+def _table(rows, title):
     table = Table(title=title, title_justify="left")
     table.add_column("Method", style="bold", min_width=8)
-    table.add_column("Median ms (range)", justify="right", no_wrap=True, min_width=19)
+    table.add_column("Total ms (range)", justify="right", no_wrap=True, min_width=19)
     table.add_column("Upload", justify="right", min_width=6)
-    if filtered:
-        table.add_column("Filter", justify="right", min_width=6)
-    table.add_column("Compute", justify="right", min_width=7)
-    table.add_column("x OPW", justify="right", min_width=5)
-    table.add_column(f"{BUDGET_MS:.0f} ms", justify="right", no_wrap=True)
+    table.add_column("Filter", justify="right", min_width=6)
+    table.add_column("Beamform", justify="right", min_width=8)
     table.add_column("Error", justify="right", min_width=5)
-    reference = next((r.median_ms for r in rows if r.method == "OPW" and r.median_ms), None)
     for row in rows:
         if row.status != "ok" or not row.samples_ms:
             table.add_row(row.method, f"{row.status}: {row.reason or ''}")
             continue
         spread = f"{_ms(row.median_ms)} ({_ms(min(row.samples_ms))}-{_ms(max(row.samples_ms))})"
-        ratio = f"{row.median_ms / reference:.2f}x" if reference else "—"
-        cells = [row.method, spread, _ms(row.upload_ms)]
-        if filtered:
-            cells.append(_ms(row.filter_ms))
-        cells += [_ms(row.compute_ms), ratio, _budget(row.median_ms), _error_cell(row)]
-        table.add_row(*cells)
+        table.add_row(row.method, spread, _ms(row.upload_ms), _ms(row.filter_ms), _ms(row.compute_ms), _error_cell(row))
     return table
-
-
-def _footnotes(rows):
-    notes = [f"{row.method}: {row.notes}" for row in rows if row.notes]
-    labels = {row.error_label for row in rows if row.error not in (None, 0) and row.error_label}
-    if labels:
-        metrics = ", ".join(ERROR_METRICS.get(label, label) for label in sorted(labels))
-        notes.append(
-            f"Error: relative L2 difference from the conventional method on the same data ({metrics}); ref = reference."
-        )
-    return notes
 
 
 def render(console: Console, report):
@@ -397,10 +306,7 @@ def render(console: Console, report):
     if sampling:
         lines[2] += f" · IQ {sampling}"
     mode = workload.get("interpolation", "linear")
-    lines.append(
-        f"interpolation: {mode}"
-        + ("" if mode == "linear" else " (not filtered OPW, two-stage OPW or hybrid DMAS, which always use linear)")
-    )
+    lines.append(f"interpolation: {mode}" + ("" if mode == "linear" else " (OPW and hybrid DMAS always use linear)"))
     telemetry = report.get("telemetry", {})
     if telemetry:
         lines.append(
@@ -413,27 +319,18 @@ def render(console: Console, report):
     console.print(Panel("\n".join(line for line in lines if line), title="rcabeam benchmark", title_align="left"))
     for note in report.get("warnings", []):
         console.print(f"[yellow]Warning:[/yellow] {note}")
-    unfiltered = [r for r in rows if r.table == UNFILTERED]
-    filtered = [r for r in rows if r.table == FILTERED]
-    if unfiltered:
-        console.print(_table("Unfiltered reconstruction", unfiltered))
-        for note in _footnotes(unfiltered):
-            console.print(f"[dim]{note}[/dim]", highlight=False)
-        console.print(
-            "[dim]Host input to host output, including allocation and transfers. Nonlinear methods have different output scales.[/dim]\n"
-        )
-    if filtered:
+    if rows:
         start, stop = workload["rank_start"], workload["rank_stop"]
-        console.print(_table(f"Channel-filtered reconstruction (SVD, retain modes [{start}, {stop}))", filtered))
-        for note in _footnotes(filtered):
-            console.print(f"[dim]{note}[/dim]", highlight=False)
+        console.print(_table(rows, f"Full pipeline with SVD channel filtering (retain modes [{start}, {stop}))"))
+        labels = sorted({ERROR_METRICS.get(r.error_label, r.error_label) for r in rows if r.error_label})
         console.print(
-            "[dim]Includes upload, a fresh complex64 SVD filter and reconstruction, on synthetic tissue, blood and noise. "
-            "Approximations are not validated on acquired data.[/dim]"
+            f"[dim]Error: relative L2 difference from the conventional method ({', '.join(labels)}). "
+            "Beamform includes allocation and download.[/dim]"
         )
+    targets = report["targets"]
     console.print(
-        f"[dim]Budget: {report['targets']['frames']} frames per {BUDGET_MS:.0f} ms ({report['targets']['prf_hz']} Hz). "
-        "Compute is everything except upload and filtering.[/dim]"
+        f"[dim]Target: {targets['frames']} frames per {targets['budget_ms']:.0f} ms ({targets['prf_hz']} Hz). "
+        "Synthetic scene; approximations are not validated on acquired data.[/dim]"
     )
 
 
@@ -501,7 +398,7 @@ def compare(console: Console, before, after, *, labels=("before", "after")):
         change = (b.median_ms - a.median_ms) / a.median_ms
         style = "green" if change < -0.05 else "red" if change > 0.05 else None
         table.add_row(
-            key.replace("/", ": ", 1),
+            key,
             _ms(a.median_ms),
             _ms(b.median_ms),
             f"[{style}]{change:+.1%}[/{style}]" if style else f"{change:+.1%}",

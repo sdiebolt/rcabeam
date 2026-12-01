@@ -51,7 +51,7 @@ def test_entrypoint_help_and_invalid_selection(examples, monkeypatch, capsys, na
     monkeypatch.setitem(sys.modules, module, SimpleNamespace(main=reject_import))
     with pytest.raises(SystemExit, match="0"):
         entry.main(["--help"])
-    assert "two-stage" in capsys.readouterr().out
+    assert ("two-stage" if name == "visualize" else "SVD channel") in capsys.readouterr().out
     with pytest.raises(SystemExit, match="2"):
         entry.main(["missing"])
 

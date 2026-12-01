@@ -21,7 +21,6 @@ def entry(monkeypatch):
 def runners(entry, monkeypatch):
     calls = []
     for name in (
-        "rca_benchmark",
         "clutter_benchmark",
         "two_stage_clutter",
         "clutter_accuracy",
@@ -39,12 +38,7 @@ def runners(entry, monkeypatch):
 def test_no_arguments_run_all_suites(entry, runners):
     report = entry.main([])
     assert tuple(report["suites"]) == entry.SUITES
-    assert runners[0] == (
-        "rca_benchmark",
-        (),
-        dict(grid=80, elements=80, angles=16, frames=200, repeat=3, interpolation="linear", sampling_mode="BS100BW"),
-    )
-    assert all(kw["rank_start"] == 40 and kw["rank_stop"] == 200 for _, _, kw in runners[1:])
+    assert all(kw["rank_start"] == 40 and kw["rank_stop"] == 200 for _, _, kw in runners)
     assert runners[-1][2]["frame_chunk"] == 128
 
 
@@ -71,11 +65,6 @@ def test_all_routes_shared_settings_and_writes_one_report(entry, runners, tmp_pa
             "2",
             "--rank-stop",
             "6",
-            "--density",
-            "8",
-            "16",
-            "--frame-chunk",
-            "3",
             "--dmas-frame-chunk",
             "128",
             "--output",
@@ -85,14 +74,13 @@ def test_all_routes_shared_settings_and_writes_one_report(entry, runners, tmp_pa
     common = dict(grid=3, elements=4, angles=2, frames=7, repeat=1, sampling_mode="BS100BW")
     filtered = dict(**common, rank_start=2, rank_stop=6)
     assert runners == [
-        ("rca_benchmark", (), dict(common, interpolation="linear")),
-        ("two_stage_clutter", (), dict(**filtered, density=[8, 16], frame_chunk=3)),
+        ("two_stage_clutter", (), dict(**filtered, density=[], frame_chunk=entry.PIPELINE_FRAME_CHUNK)),
         ("approximation_benchmark", (), dict(**filtered, family="xdoppler-rc-fmas", interpolation="linear")),
         ("approximation_benchmark", (), dict(**filtered, family="st-sw", interpolation="linear")),
         ("approximation_benchmark", (), dict(**filtered, family="dmas", frame_chunk=128, interpolation="linear")),
     ]
     assert json.loads(path.read_text()) == report
-    assert report["targets"]["complete_pipeline_ms"] == report["targets"]["reconstruction_only_ms"] == 400
+    assert report["targets"]["budget_ms"] == 400
     assert '"suites"' not in capsys.readouterr().out
 
 
@@ -117,11 +105,7 @@ def test_extended_precision_is_opt_in_and_has_separate_fixture(entry, runners):
         ["--rank-start", "-1"],
         ["--rank-stop", "2"],
         ["--rank-start", "201"],
-        ["--frame-chunk", "0"],
         ["--dmas-frame-chunk", "0"],
-        ["--density", "nan"],
-        ["--density", "1"],
-        ["--density", "8", "8"],
     ],
 )
 def test_invalid_arguments_before_optional_imports(entry, monkeypatch, args):
@@ -135,11 +119,13 @@ def test_help_before_optional_imports(entry, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="0"):
         entry.main(["--help"])
     text = capsys.readouterr().out
-    assert "--suite" not in text and "--extended-clutter" not in text and "two-stage" in text
+    assert "--suite" not in text and "--extended-clutter" not in text and "--density" not in text
 
 
 def test_strict_report_rejects_nonfinite_details(entry, runners, monkeypatch, tmp_path):
-    monkeypatch.setitem(sys.modules, "_support.rca_benchmark", SimpleNamespace(main=lambda **kw: {"bad": float("nan")}))
+    monkeypatch.setitem(
+        sys.modules, "_support.two_stage_clutter", SimpleNamespace(run=lambda **kw: {"bad": float("nan")})
+    )
     path = tmp_path / "report.json"
     with pytest.raises(ValueError):
         entry.main(["--output", str(path)])
@@ -149,14 +135,12 @@ def test_strict_report_rejects_nonfinite_details(entry, runners, monkeypatch, tm
 def test_real_gpu_all_suites(entry, monkeypatch, tmp_path):
     pytest.importorskip("cupy")
     pytest.importorskip("rcabeam._cuda_impl")
-    reconstruction = importlib.import_module("_support.rca_benchmark")
     clutter = importlib.import_module("_support.clutter_benchmark")
     pipeline = importlib.import_module("_support.two_stage_clutter")
     filters = importlib.import_module("_support.clutter_pipeline")
     approximation = importlib.import_module("_support.approximation_benchmark")
-    for module in (reconstruction, clutter, pipeline, filters, approximation):
+    for module in (clutter, pipeline, filters, approximation):
         monkeypatch.setattr(module, "monitor_gpu", lambda bus: nullcontext([]))
-    monkeypatch.setattr(reconstruction, "_matrix_reference", lambda *args: None)
     path = tmp_path / "all.json"
     import rcabeam.gpu_clutter as gpu_clutter
 
@@ -178,10 +162,6 @@ def test_real_gpu_all_suites(entry, monkeypatch, tmp_path):
                 "1",
                 "--rank-start",
                 "2",
-                "--density",
-                "8",
-                "--frame-chunk",
-                "3",
                 "--dmas-frame-chunk",
                 "4",
                 "--output",
@@ -192,15 +172,13 @@ def test_real_gpu_all_suites(entry, monkeypatch, tmp_path):
     assert all(call.kwargs["precision"] == "complex64" for call in solver.call_args_list)
     assert json.loads(path.read_text()) == report
     assert set(report["suites"]) == set(entry.SUITES)
-    reconstructed = report["suites"]["reconstruction"]
-    assert reconstructed["channel_shape"] == [276, 4, 2, 7]
-    assert all(len(trials) == 1 for trials in reconstructed["trials"].values())
-    assert all(suite["filter"] == "svd64" for name, suite in report["suites"].items() if name != "reconstruction")
+    assert report["suites"]["pipeline"]["channel_shape"] == [276, 4, 2, 7]
+    assert all(suite["filter"] == "svd64" for suite in report["suites"].values())
     comparison = importlib.import_module("benchmark_clutter").main(
         ["--grid", "3", "--elements", "4", "--angles", "2", "--frames", "7", "--repeat", "1"]
     )
     assert len(comparison["suites"]["clutter"]["filtered"]) == 8
-    assert report["suites"]["pipeline"]["results"]["cases"]["two_stage/8"]["trials"]
+    assert report["suites"]["pipeline"]["results"]["cases"]["conventional"]["trials"]
     assert report["suites"]["dmas"]["frame_chunk"] == 4
     for method in ("xdoppler", "rc_fmas"):
         timings = report["suites"]["xdoppler-rc-fmas"]["methods"][method]["trials_ms"]
