@@ -8,7 +8,11 @@ rcabeam, and compares the Doppler velocity with the analytic rigid-rotation fiel
 export FIELD_II_DIR=/path/to/field_ii          # The unpacked Linux download; it is not redistributed here.
 uv run --no-sync examples/spinning_ball.py simulate --workers 24      # The moving ball; about 10-15 minutes on 32 cores.
 uv run --no-sync examples/spinning_ball.py add-tissue --workers 24    # Optional static tissue around it; about 10 minutes.
+# Pulsating tissue (rigid axial motion) is simulated per frame, so use a sparser box: about 40 minutes on 32 cores.
+uv run --no-sync examples/spinning_ball.py add-tissue --density 1500 --amplitude 60 --half-extent-mm 2.4 \
+    --motion-um 20 --motion-hz 5 --name tissue_moving --output ~/.cache/rcabeam/spinning_ball/rf_moving.npz
 uv run --no-sync examples/spinning_ball.py benchmark                  # Every method, every acquisition mode.
+uv run --no-sync examples/spinning_ball.py benchmark --rf rf_moving.npz --clutter-rank 1 2 3 4 6 8   # Rank sweep.
 ```
 
 `benchmark` beamforms the cached RF with each method and scores it against the true ball:
@@ -20,6 +24,7 @@ uv run --no-sync examples/spinning_ball.py benchmark                  # Every me
   map is brought to an amplitude scale first, using the exponent measured by doubling the RF.
 - **Clutter filter:** with tissue present the channel data are filtered with a joint SVD across frames before beamforming
   (`--clutter-rank`, two components by default). Without it the tissue, about 43 dB above the ball, hides the ball.
+  Several ranks give a sweep: velocity error, the share of the ball's power kept, and the contrast and Dice of each method.
 
 - **Model:** 80 + 80 elements at 0.11 mm pitch, rows 8.8 mm long and 0.1 mm wide (the kerf is assumed). Each plane-wave
   transmission is simulated for the row aperture transmitting and the column aperture receiving (RC), and the reverse (CR),
@@ -28,5 +33,5 @@ uv run --no-sync examples/spinning_ball.py benchmark                  # Every me
 - **Acquisition modes:** `bs100bw` is direct quadrature sampling (I and Q from consecutive RF samples), `ideal-15` and
   `ideal-30` demodulate by mixing and lowpass filtering.
 - **Checked against:** a single point scatterer, which rcabeam's OPW focuses at the true position in every mode.
-- **Limits:** frames are fired at once (no motion between angles), the tissue is perfectly static (the clutter has rank 1),
+- **Limits:** frames are fired at once (no motion between angles), the tissue moves rigidly along z only (static, or a sinusoid), so its clutter has a low rank,
   there is no attenuation, and the ball's scatterer density is about 10 per resolution cell. The simulation parameters are in `_support/field_ii.py`.

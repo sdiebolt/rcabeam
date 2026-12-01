@@ -69,18 +69,48 @@ def test_tissue_fills_the_box_outside_the_ball_at_the_requested_density(modules)
     assert amplitudes.std() == pytest.approx(5.0, rel=0.15)
 
 
-def test_static_jobs_cover_every_scatterer_once_for_each_aperture_and_angle(modules):
+@pytest.mark.parametrize("moving", [False, True])
+def test_tissue_jobs_cover_every_scatterer_once_per_aperture_angle_and_frame(modules, moving):
     field_ii, _ = modules
-    ball, sequence = field_ii.Ball(), field_ii.Sequence(angles_deg=(-4.0, 4.0))
-    tissue = field_ii.Tissue(half_extent=(1e-3, 1e-3, 1e-3), density_per_mm3=500.0, chunk=300)
-    points, _, config, angle, first, last = field_ii._static_jobs(tissue, ball, sequence)
-    for c in (1, 2):
-        for a in (1, 2):
-            selected = (config == c) & (angle == a)
-            covered = np.concatenate(
-                [np.arange(start, stop + 1) for start, stop in zip(first[selected], last[selected], strict=True)]
-            )
-            np.testing.assert_array_equal(np.sort(covered), np.arange(1, len(points) + 1))
+    ball, sequence = field_ii.Ball(), field_ii.Sequence(angles_deg=(-4.0, 4.0), frames=3, prf_hz=500.0)
+    tissue = field_ii.Tissue(
+        half_extent=(1e-3, 1e-3, 1e-3), density_per_mm3=500.0, chunk=300, motion_amplitude=20e-6 if moving else 0.0
+    )
+    jobs = field_ii._tissue_jobs(tissue, ball, sequence)
+    frames = 3 if moving else 1
+    assert set(jobs["frame"]) == set(range(frames))
+    assert np.allclose(jobs["times"], jobs["frame"] / 500.0 if moving else 0.0)
+    count = len(jobs["points"])
+    for config in (1, 2):
+        for angle in (1, 2):
+            for frame in range(frames):
+                selected = (jobs["config"] == config) & (jobs["angle"] == angle) & (jobs["frame"] == frame)
+                covered = np.concatenate(
+                    [
+                        np.arange(start, stop + 1)
+                        for start, stop in zip(jobs["first"][selected], jobs["last"][selected], strict=True)
+                    ]
+                )
+                np.testing.assert_array_equal(np.sort(covered), np.arange(1, count + 1))
+
+
+def test_moving_tissue_adds_its_own_frames_to_the_ball(modules):
+    field_ii, spinning_ball = modules
+    rng = np.random.default_rng(2)
+    recording = _recording(field_ii, spinning_ball, tissue=True)
+    moving = spinning_ball.Recording(
+        recording.ball,
+        recording.sequence,
+        recording.rc,
+        recording.cr,
+        recording.t_start,
+        field_ii.Tissue(motion_amplitude=20e-6),
+        rng.normal(size=(16, 4, 2, 3)).astype(np.float32),
+        rng.normal(size=(16, 4, 2, 3)).astype(np.float32),
+    )
+    rc, _ = spinning_ball.total_rf(moving, snr_db=None)
+    np.testing.assert_allclose(rc, moving.rc + moving.tissue_rc)
+    assert moving.tissue.moving and not field_ii.Tissue().moving
 
 
 def _core_ball_map(spinning_ball, ball, grid, inside, outside):

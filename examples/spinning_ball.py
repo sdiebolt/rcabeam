@@ -20,7 +20,7 @@ def main(argv=None):
     sim.add_argument("--frames", type=int, default=24)
     sim.add_argument("--prf", type=float, default=500.0, help="Frame rate in Hz")
     tissue = sub.add_parser(
-        "add-tissue", help="Simulate static tissue around the cached ball and add it to the recording"
+        "add-tissue", help="Simulate tissue (static or pulsating) around the cached ball and add it to the recording"
     )
     tissue.add_argument("--work-dir", type=Path, default=DEFAULT_DIR)
     tissue.add_argument("--workers", type=int, default=24)
@@ -28,12 +28,27 @@ def main(argv=None):
     tissue.add_argument(
         "--amplitude", type=float, default=30.0, help="Tissue scatterer amplitude against 1 for the ball"
     )
+    tissue.add_argument(
+        "--half-extent-mm", type=float, default=3.0, help="Half width of the tissue box around the ball"
+    )
+    tissue.add_argument(
+        "--motion-um", type=float, default=0.0, help="Rigid axial pulsation amplitude; 0 keeps it static"
+    )
+    tissue.add_argument("--motion-hz", type=float, default=5.0)
+    tissue.add_argument("--name", default="tissue", help="Prefix of the tissue files in the work directory")
+    tissue.add_argument("--output", type=Path, help="Recording to write (default: update rf.npz)")
     bench = sub.add_parser("benchmark", help="Beamform the cached RF in every acquisition mode and score every method")
     bench.add_argument("--work-dir", type=Path, default=DEFAULT_DIR)
     bench.add_argument(
         "--snr-db", type=float, default=20.0, help="RF noise below the ball's echo; 0 or less disables it"
     )
-    bench.add_argument("--clutter-rank", type=int, help="Temporal components removed (default: 2 with tissue, else 0)")
+    bench.add_argument("--rf", default="rf.npz", help="Recording in the work directory")
+    bench.add_argument(
+        "--clutter-rank",
+        type=int,
+        nargs="+",
+        help="Temporal components removed (default: 2 with tissue, else 0); several give a sweep",
+    )
     bench.add_argument(
         "--modes", nargs="+", default=["ideal-15", "bs100bw"], choices=["ideal-15", "ideal-30", "bs100bw"]
     )
@@ -60,14 +75,22 @@ def main(argv=None):
 
         path = args.work_dir / "rf.npz"
         recording = spinning_ball.load(path)
-        tissue = field_ii.Tissue(density_per_mm3=args.density, amplitude=args.amplitude)
-        field_ii.simulate_tissue(tissue, recording.ball, recording.sequence, args.work_dir, workers=args.workers)
-        _, _, _, scale = field_ii.assemble(recording.ball, recording.sequence, args.work_dir)
-        tissue_rc, tissue_cr = field_ii.assemble_tissue(
-            tissue, recording.ball, recording.sequence, args.work_dir, scale
+        extent = args.half_extent_mm * 1e-3
+        tissue = field_ii.Tissue(
+            half_extent=(extent, extent, extent),
+            density_per_mm3=args.density,
+            amplitude=args.amplitude,
+            motion_amplitude=args.motion_um * 1e-6,
+            motion_hz=args.motion_hz,
+            chunk=60_000 if args.motion_um else 40_000,
         )
+        args_rest = (recording.ball, recording.sequence, args.work_dir)
+        field_ii.simulate_tissue(tissue, *args_rest[:2], args.work_dir, workers=args.workers, name=args.name)
+        _, _, _, scale = field_ii.assemble(*args_rest)
+        tissue_rc, tissue_cr = field_ii.assemble_tissue(tissue, *args_rest, scale, name=args.name)
+        output = args.output or path
         spinning_ball.save(
-            path,
+            output,
             spinning_ball.Recording(
                 *(getattr(recording, f) for f in ("ball", "sequence", "rc", "cr", "t_start")),
                 tissue,
@@ -75,17 +98,25 @@ def main(argv=None):
                 tissue_cr,
             ),
         )
-        print(f"Saved {path} with tissue")
+        print(f"Saved {output} with tissue")
         return None
 
     from _support import spinning_ball
     from rich.console import Console
 
-    recording = spinning_ball.load(args.work_dir / "rf.npz")
+    recording = spinning_ball.load(args.work_dir / args.rf)
     snr_db = args.snr_db if args.snr_db > 0 else None
-    rank = args.clutter_rank if args.clutter_rank is not None else (2 if recording.tissue is not None else 0)
+    console = Console()
+    if args.clutter_rank and len(args.clutter_rank) > 1:
+        if recording.tissue is None:
+            parser.error("A clutter-rank sweep needs a recording with tissue")
+        spinning_ball.render_sweep(
+            console, recording, snr_db, *spinning_ball.sweep(recording, args.clutter_rank, snr_db=snr_db)
+        )
+        return None
+    rank = args.clutter_rank[0] if args.clutter_rank else (2 if recording.tissue is not None else 0)
     grid, velocity, scores = spinning_ball.run(recording, modes=tuple(args.modes), snr_db=snr_db, clutter_rank=rank)
-    spinning_ball.render(Console(), recording, snr_db, rank, velocity, scores)
+    spinning_ball.render(console, recording, snr_db, rank, velocity, scores)
     if args.output:
         import numpy as np
 

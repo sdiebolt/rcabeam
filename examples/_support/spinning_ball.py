@@ -31,7 +31,10 @@ EVALUATION_RADIUS = 0.7  # Fraction of the ball radius scored; the point-spread 
 
 @dataclass(frozen=True)
 class Recording:
-    """Simulated RF: the moving ball (samples, channels, angles, frames) and optional static tissue (samples, channels, angles)."""
+    """Simulated RF: the moving ball (samples, channels, angles, frames) and optional tissue.
+
+    Static tissue is (samples, channels, angles), the same in every frame; moving tissue has a trailing frame axis.
+    """
 
     ball: Ball
     sequence: Sequence
@@ -81,8 +84,9 @@ def total_rf(recording: Recording, snr_db, seed=0):
     """
     rc, cr = recording.rc, recording.cr
     if recording.tissue is not None:
-        rc = rc + recording.tissue_rc[..., None]
-        cr = cr + recording.tissue_cr[..., None]
+        rc, cr = (
+            v + (t[..., None] if t.ndim == 3 else t) for v, t in ((rc, recording.tissue_rc), (cr, recording.tissue_cr))
+        )
     if snr_db is None:
         return rc, cr
     power = float(np.mean(np.concatenate([recording.rc.ravel(), recording.cr.ravel()]) ** 2))
@@ -231,7 +235,16 @@ def relative_difference(a, b, ball: Ball, grid):
     return float(np.linalg.norm(a / np.linalg.norm(a) - b / np.linalg.norm(b)))
 
 
-def run(recording: Recording, *, modes=MODES, methods=tuple(METHODS), snr_db=20.0, clutter_rank=None, step=0.05e-3):
+def run(
+    recording: Recording,
+    *,
+    modes=MODES,
+    methods=tuple(METHODS),
+    snr_db=20.0,
+    clutter_rank=None,
+    step=0.05e-3,
+    degrees=None,
+):
     """Score every method in every acquisition mode on the same RF, noise and clutter filter.
 
     ``clutter_rank`` is the number of temporal singular components removed from the channel data before beamforming;
@@ -242,7 +255,8 @@ def run(recording: Recording, *, modes=MODES, methods=tuple(METHODS), snr_db=20.
     if clutter_rank is None:
         clutter_rank = 2 if recording.tissue is not None else 0
     grid = volume_grid(ball, step)
-    degrees = homogeneity_degree(recording.rc, recording.cr, t_start, sequence, ball, grid, methods)
+    if degrees is None:
+        degrees = homogeneity_degree(recording.rc, recording.cr, t_start, sequence, ball, grid, methods)
     rc, cr = total_rf(recording, snr_db)
     velocity, scores, maps = {}, {m: {} for m in methods}, {}
     for mode in modes:
@@ -257,6 +271,72 @@ def run(recording: Recording, *, modes=MODES, methods=tuple(METHODS), snr_db=20.
                 maps[mode][method], maps[reference][method], ball, grid
             )
     return grid, velocity, scores
+
+
+def sweep(recording: Recording, ranks, *, methods=tuple(METHODS), snr_db=20.0, step=0.05e-3):
+    """Score every method in the reference mode for each clutter-filter rank, and the ball power each rank leaves.
+
+    ``kept`` is the OPW power in the core relative to the same ball without tissue or filtering. Returns
+    ``(velocity, scores, kept)`` keyed by rank.
+    """
+    ball, sequence, t_start = recording.ball, recording.sequence, recording.t_start
+    grid = volume_grid(ball, step)
+    degrees = homogeneity_degree(recording.rc, recording.cr, t_start, sequence, ball, grid, methods)
+    _, _, _, radius = _regions(ball, grid)
+    core = radius <= EVALUATION_RADIUS * ball.radius
+    rc, cr = total_rf(Recording(ball, sequence, recording.rc, recording.cr, t_start), snr_db)
+    reference = power_maps(rc, cr, t_start, sequence, REFERENCE_MODE, grid, methods=("opw",))[0]["opw"][core].mean()
+    velocity, scores, kept = {}, {}, {}
+    for rank in ranks:
+        _, velocity[rank], scores[rank] = run(
+            recording,
+            modes=(REFERENCE_MODE,),
+            methods=methods,
+            snr_db=snr_db,
+            clutter_rank=rank,
+            step=step,
+            degrees=degrees,
+        )
+        velocity[rank] = velocity[rank][REFERENCE_MODE]
+        scores[rank] = {m: r[REFERENCE_MODE] for m, r in scores[rank].items()}
+        kept[rank] = float(scores[rank]["opw"]["values"][core].mean() / reference)
+    return velocity, scores, kept
+
+
+def render_sweep(console, recording: Recording, snr_db, velocity, scores, kept):
+    tissue = recording.tissue
+    motion = (
+        "static" if not tissue.moving else f"moving {tissue.motion_amplitude * 1e6:g} um at {tissue.motion_hz:g} Hz"
+    )
+    ranks = list(velocity)
+    table = Table(
+        title=f"Clutter rank (components removed), tissue {motion}, {tissue_to_blood_db(recording):.0f} dB above the ball"
+    )
+    for label in ("Rank", "Bias mm/s", "RMSE mm/s", "Correlation", "Slope", "Ball power kept"):
+        table.add_column(label, justify="right")
+    for rank in ranks:
+        v = velocity[rank]
+        table.add_row(
+            str(rank),
+            f"{v['bias_mm_s']:+.2f}",
+            f"{v['rmse_mm_s']:.2f}",
+            f"{v['correlation']:.3f}",
+            f"{v['slope']:.2f}",
+            f"{kept[rank]:.2f}",
+        )
+    console.print(table)
+    console.print(
+        "[dim]OPW axial velocity inside 0.7 of the radius; power kept is OPW core power against the ball alone.[/dim]\n"
+    )
+    for key, label, fmt in (("contrast_db", "Contrast (dB)", "{:.1f}"), ("dice", "Dice", "{:.2f}")):
+        table = Table(title=f"{label} by clutter rank")
+        table.add_column("Method")
+        for rank in ranks:
+            table.add_column(str(rank), justify="right")
+        for method in METHODS:
+            if method in scores[ranks[0]]:
+                table.add_row(METHODS[method], *(fmt.format(scores[rank][method][key]) for rank in ranks))
+        console.print(table)
 
 
 def render(console, recording: Recording, snr_db, clutter_rank, velocity, scores):

@@ -78,6 +78,12 @@ class Tissue:
     amplitude: float = 30.0
     seed: int = 11
     chunk: int = 40_000  # Scatterers per Field II job.
+    motion_amplitude: float = 0.0  # Rigid axial pulsation in m: z shifts by amplitude * sin(2 pi motion_hz t).
+    motion_hz: float = 5.0
+
+    @property
+    def moving(self):
+        return self.motion_amplitude != 0.0
 
     def draw(self, ball: Ball):
         rng = np.random.default_rng(self.seed)
@@ -113,9 +119,7 @@ class Sequence:
             np.arange(self.frames), np.arange(len(self.angles_deg)), [1, 2], indexing="ij"
         )
         frame, angle, config = (v.ravel() for v in (frame, angle, config))
-        order = angle * 2 + (config - 1)  # Position of the transmission inside its frame.
-        times = frame / self.prf_hz + (0.0 if self.tx_prf_hz is None else order / self.tx_prf_hz)
-        return config, angle + 1, frame, times
+        return config, angle + 1, frame, self.time(frame, angle, config)
 
     def tx_offsets(self, c=SOUND_SPEED):
         """Per-angle transmit offset in seconds: the smallest whole number of carrier periods keeping delays positive."""
@@ -133,6 +137,11 @@ class Sequence:
     def arrival_start(self, t_start):
         """Per-angle time of the first RF sample on the geometric time-of-flight axis that rcabeam assumes."""
         return t_start - self.pulse_lag() - self.tx_offsets()
+
+    def time(self, frame, angle, config):
+        """Time of a transmission: its frame, plus its position in the frame when ``tx_prf_hz`` is set (zero-based angle)."""
+        order = angle * 2 + (config - 1)
+        return frame / self.prf_hz + (0.0 if self.tx_prf_hz is None else order / self.tx_prf_hz)
 
     def window(self, ball, c=SOUND_SPEED):
         """First-sample time (a whole number of carrier periods) and sample count that cover the ball's echoes."""
@@ -231,40 +240,56 @@ def simulate(ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=Non
     return _launch(work_dir, "params.mat", len(times), "tx", workers, matlab)
 
 
-def _static_jobs(tissue: Tissue, ball: Ball, sequence: Sequence):
+def _tissue_jobs(tissue: Tissue, ball: Ball, sequence: Sequence):
+    """Scatterers and the transmissions of the tissue: once per aperture and angle if static, else once per frame too."""
     points, amplitudes = tissue.draw(ball)
     chunks = [(a, min(a + tissue.chunk, len(points))) for a in range(0, len(points), tissue.chunk)]
-    config, angle, chunk = np.meshgrid(
-        [1, 2], np.arange(len(sequence.angles_deg)), np.arange(len(chunks)), indexing="ij"
+    frames = sequence.frames if tissue.moving else 1
+    frame, config, angle, chunk = (
+        v.ravel()
+        for v in np.meshgrid(
+            np.arange(frames), [1, 2], np.arange(len(sequence.angles_deg)), np.arange(len(chunks)), indexing="ij"
+        )
     )
-    config, angle, chunk = (v.ravel() for v in (config, angle, chunk))
     first = np.array([chunks[c][0] + 1 for c in chunk], float)
     last = np.array([chunks[c][1] for c in chunk], float)
-    return points, amplitudes, config, angle + 1, first, last
+    times = sequence.time(frame, angle, config) if tissue.moving else np.zeros(len(config))
+    return dict(
+        points=points,
+        amplitudes=amplitudes,
+        config=config,
+        angle=angle + 1,
+        frame=frame,
+        first=first,
+        last=last,
+        times=times,
+    )
 
 
-def simulate_tissue(tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None):
-    """Run the static tissue once per aperture and angle (split into scatterer chunks); it is the same in every frame."""
+def simulate_tissue(
+    tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None, name="tissue"
+):
+    """Run the tissue with Field II, in scatterer chunks. Static tissue is the same in every frame, so it runs once."""
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
-    points, amplitudes, config, angle, first, last = _static_jobs(tissue, ball, sequence)
-    savemat(
-        work_dir / "tissue_params.mat",
-        dict(
-            _common_params(sequence),
-            config=config.astype(float),
-            angle_index=angle.astype(float),
-            times=np.zeros(len(config)),
-            first=first,
-            last=last,
-            points=points,
-            amplitudes=amplitudes,
-            center=np.asarray(ball.center),
-            axis=np.asarray(ball.axis, float),
-            omega=0.0,
-        ),
+    jobs = _tissue_jobs(tissue, ball, sequence)
+    params = dict(
+        _common_params(sequence),
+        config=jobs["config"].astype(float),
+        angle_index=jobs["angle"].astype(float),
+        times=jobs["times"],
+        first=jobs["first"],
+        last=jobs["last"],
+        points=jobs["points"],
+        amplitudes=jobs["amplitudes"],
+        center=np.asarray(ball.center),
+        axis=np.asarray(ball.axis, float),
+        omega=0.0,
     )
-    return _launch(work_dir, "tissue_params.mat", len(config), "tissue_tx", workers, matlab)
+    if tissue.moving:
+        params |= dict(shift_amplitude=tissue.motion_amplitude, shift_hz=tissue.motion_hz)
+    savemat(work_dir / f"{name}_params.mat", params)
+    return _launch(work_dir, f"{name}_params.mat", len(jobs["config"]), f"{name}_tx", workers, matlab)
 
 
 def _decimated(path, t_start, samples, offset_rate=FIELD_II_RATE_HZ):
@@ -300,14 +325,16 @@ def assemble(ball: Ball, sequence: Sequence, work_dir):
     return rf[0] * np.float32(scale), rf[1] * np.float32(scale), t_start, float(scale)
 
 
-def assemble_tissue(tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, scale):
-    """RF of the static tissue, ``(rc, cr)`` shaped (samples, channels, angles), on the ball's time axis and scale."""
-    out_dir = Path(work_dir) / "tissue_tx"
-    _, _, config, angle, _, _ = _static_jobs(tissue, ball, sequence)
+def assemble_tissue(tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, scale, name="tissue"):
+    """RF of the tissue on the ball's time axis and scale: ``(rc, cr)`` shaped (samples, channels, angles[, frames])."""
+    out_dir = Path(work_dir) / f"{name}_tx"
+    jobs = _tissue_jobs(tissue, ball, sequence)
     t_start, samples = sequence.window(ball)
-    rf = [np.zeros((samples, probe.ELEMENTS, len(sequence.angles_deg))) for _ in (0, 1)]
-    for job in range(len(config)):
-        rf[config[job] - 1][:, :, angle[job] - 1] += _decimated(out_dir / f"tx_{job + 1:05d}.mat", t_start, samples)
+    shape = (samples, probe.ELEMENTS, len(sequence.angles_deg)) + ((sequence.frames,) if tissue.moving else ())
+    rf = [np.zeros(shape) for _ in (0, 1)]
+    for job in range(len(jobs["config"])):
+        index = (slice(None), slice(None), jobs["angle"][job] - 1) + ((jobs["frame"][job],) if tissue.moving else ())
+        rf[jobs["config"][job] - 1][index] += _decimated(out_dir / f"tx_{job + 1:05d}.mat", t_start, samples)
     return tuple((v * scale).astype(np.float32) for v in rf)
 
 
