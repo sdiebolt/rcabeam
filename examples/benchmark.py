@@ -9,7 +9,6 @@ from _support.report import build_report, compare, load, render
 from rich.console import Console
 
 SUITES = ("pipeline", "xdoppler-rc-fmas", "st-sw", "dmas")
-PIPELINE_FRAME_CHUNK = 32  # Unused by conventional OPW; the pipeline suite still takes one.
 
 
 def main(argv=None):
@@ -56,9 +55,7 @@ def main(argv=None):
     }
     for suite in SUITES:
         if suite == "pipeline":
-            result = importlib.import_module("_support.two_stage_clutter").run(
-                **filtered, density=[], frame_chunk=PIPELINE_FRAME_CHUNK
-            )
+            result = importlib.import_module("_support.opw_pipeline").run(**filtered)
         else:
             options = dict(family=suite, **filtered, interpolation=args.interpolation)
             if suite == "dmas":

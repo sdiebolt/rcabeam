@@ -21,18 +21,9 @@ def _suites(scale=1.0):
     }
     stages = {"upload_ms": [20, 22, 21], "filter_ms": [300, 310, 305]}
     return {
-        "pipeline": {"results": {"cases": {"conventional": case([1300, 1500, 1400])}}},
+        "pipeline": case([1300, 1500, 1400]),
         "xdoppler-rc-fmas": {"methods": {"rc_fmas": {"trials_ms": [1500], "stages_ms": stages}}},
-        "st-sw": {
-            "methods": {
-                "conventional": {"trials_ms": [3800], "relative_l2": {"weighted_power": 0.0, "weights": 0.0}},
-                "one_plane": {
-                    "trials_ms": [1100],
-                    "stages_ms": stages,
-                    "relative_l2": {"weighted_power": 0.4, "weights": 0.37},
-                },
-            }
-        },
+        "st-sw": {"methods": {"conventional": {"trials_ms": [3800]}}},
         "dmas": {
             "frame_chunk": 128,
             "methods": {
@@ -45,7 +36,7 @@ def _suites(scale=1.0):
 
 def test_one_row_per_method_in_a_stable_order(report_module):
     methods = [r.method for r in report_module.rows_from_suites(_suites())]
-    assert methods == ["OPW", "RC-FMAS", "St-SW", "St-SW one-plane", "DMAS-CCF-ACF", "DMAS hybrid"]
+    assert methods == ["OPW", "RC-FMAS", "St-SW", "DMAS-CCF-ACF", "DMAS hybrid"]
 
 
 def test_row_statistics_and_errors(report_module):
@@ -60,7 +51,7 @@ def test_row_statistics_and_errors(report_module):
 
 
 def test_failed_cases_are_reported_not_dropped(report_module):
-    suites = {"pipeline": {"results": {"cases": {"conventional": {"skipped": "insufficient GPU memory"}}}}}
+    suites = {"pipeline": {"skipped": "insufficient GPU memory"}}
     (row,) = report_module.rows_from_suites(suites)
     assert row.method == "OPW" and row.status == "skipped" and "memory" in row.reason and row.median_ms is None
 
@@ -105,7 +96,7 @@ def test_render_shows_one_table_with_environment_and_errors(report_module):
     assert text.count("Full pipeline with SVD channel filtering") == 1 and "Unfiltered" not in text
     assert "1,400 (1,300-1,500)" in text
     assert "10.9%" in text and "ref" in text and "Target: 200 frames per 400 ms" in text
-    assert "response (DMAS)" in text and "weighted power (St-SW)" in text
+    assert "response (DMAS)" in text
     assert "{" not in text and "nan" not in text.lower() and "Two-stage" not in text
 
 

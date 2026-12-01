@@ -31,16 +31,14 @@ def test_all_methods_one_frame_and_selective_normalization(visualization, monkey
 
     def native(data, grid, geom, angles, method):
         assert data[0].shape[-1] == 1
-        volume = np.full(shape, 4 if method == "opw" else 36, np.float32)
+        volume = np.full(shape, {"opw": 4, "st_sw": 9}.get(method, 36), np.float32)
         if method == "dmas":
             volume[0, 0, 0] = -2
         return volume, None
 
     monkeypatch.setattr(visualization, "ensemble_scene", scene)
     monkeypatch.setattr(visualization, "native_maps", native)
-    monkeypatch.setattr(visualization, "_plane_power", lambda *args: np.ones(shape))
-    monkeypatch.setattr(visualization, "_stsw", lambda *args: (np.full(shape, 9), np.ones(shape)))
-    monkeypatch.setattr(visualization, "_hybrid", lambda *args: np.full(shape, 18))
+    monkeypatch.setattr(visualization, "hybrid_dmas", lambda *args: np.full(shape, 18))
     monkeypatch.setattr(
         visualization, "_matrix_reference", lambda *args: np.full(shape, 100, np.float32) if matrix else None
     )
@@ -57,19 +55,15 @@ def test_all_methods_one_frame_and_selective_normalization(visualization, monkey
     monkeypatch.setattr(visualization, "console", Console(file=output, color_system=None))
     volumes, axes = visualization.main(show=show)
     assert scene_calls == [(80, 80, 16, 1)]
-    assert len(volumes) == (12 if matrix else 11)
+    assert len(volumes) == (7 if matrix else 6)
     assert axes is grid
     maps = dict(volumes)
     assert maps[visualization.DMAS[0]][0, 0, 0] == -2
     assert bool(displays) == show
     if show:
         opts = displays[0][1]
-        assert opts["reference_peak"] == {
-            **dict.fromkeys(visualization.OPW, 4),
-            **dict.fromkeys(visualization.STSW, 9),
-            **dict.fromkeys(visualization.DMAS, 36),
-        }
-        assert opts["grid_shape"] == (3, 4)
+        assert opts["reference_peak"] == dict.fromkeys(visualization.DMAS, 36)
+        assert opts["grid_shape"] == (2, 4)
         assert opts["amplitude_layers"] == visualization.DMAS
     if not matrix:
         assert "FPM skipped" in output.getvalue()
@@ -118,7 +112,7 @@ def test_real_gpu_all_method_headless_smoke(visualization, monkeypatch):
     monkeypatch.setattr(visualization, "ensemble_scene", lambda *args: scene(3, 4, 2, 1))
     monkeypatch.setattr(visualization, "_matrix_reference", lambda *args: None)
     volumes, grid = visualization.main(show=False)
-    assert len(volumes) == 11
+    assert len(volumes) == 6
     assert all(volume.shape == (3, 157, 3) and np.isfinite(volume).all() for _, volume in volumes)
     assert tuple(len(axis) for axis in grid) == (3, 157, 3)
 
@@ -144,14 +138,14 @@ def test_filtered_stsw_comparison_and_archive(visualization, monkeypatch, tmp_pa
         assert basis == "basis"
         return filtered
 
-    def stsw(data, angles, axes, geom, planes):
-        assert data[0] is (filtered[0] if scene == "filtered" else raw)
+    def stsw(data, axes, geom, angles, method):
+        assert method == "st_sw" and data[0] is (filtered[0] if scene == "filtered" else raw)
         power = np.zeros((2, 1, 3), np.float32)
-        power[1, 0, 2] = 10 + planes
-        return power, np.full(power.shape, planes / 2)
+        power[1, 0, 2] = 10
+        return power, np.full(power.shape, 0.5)
 
     monkeypatch.setattr(visualization, "clutter_scene", mixture)
-    monkeypatch.setattr(visualization, "_stsw", stsw)
+    monkeypatch.setattr(visualization, "native_maps", stsw)
     monkeypatch.setitem(
         sys.modules, "rcabeam.gpu_clutter", SimpleNamespace(temporal_basis=basis, apply_temporal_filter=remove)
     )
@@ -168,12 +162,12 @@ def test_filtered_stsw_comparison_and_archive(visualization, monkeypatch, tmp_pa
     expected, _ = visualization.main(show=False, scene=scene, view="st-sw", save=file)
     assert calls == ([3] if scene == "filtered" else [])
     actual, axes = visualization.open_saved(file)
-    assert tuple(dict(actual)) == (*visualization.STSW, *visualization.WEIGHTS)
+    assert tuple(dict(actual)) == ("St-SW", *visualization.WEIGHTS)
     for (_, a), (_, b) in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(a, b)
     for a, b in zip(axes, grid, strict=True):
         np.testing.assert_array_equal(a, b)
     opts = displays[0]
-    assert opts["ndisplay"] == 2 and opts["slice_y"] == 2 and opts["grid_shape"] == (2, 3)
+    assert opts["ndisplay"] == 2 and opts["slice_y"] == 2 and opts["grid_shape"] == (1, 2)
     assert set(opts["weight_layers"]) == set(visualization.WEIGHTS)
-    assert opts["reference_peak"] == dict.fromkeys(visualization.STSW, 10)
+    assert opts["reference_peak"] == {}

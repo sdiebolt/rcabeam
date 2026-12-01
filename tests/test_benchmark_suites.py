@@ -22,7 +22,7 @@ def runners(entry, monkeypatch):
     calls = []
     for name in (
         "clutter_benchmark",
-        "two_stage_clutter",
+        "opw_pipeline",
         "clutter_accuracy",
         "approximation_benchmark",
     ):
@@ -74,7 +74,7 @@ def test_all_routes_shared_settings_and_writes_one_report(entry, runners, tmp_pa
     common = dict(grid=3, elements=4, angles=2, frames=7, repeat=1, sampling_mode="BS100BW")
     filtered = dict(**common, rank_start=2, rank_stop=6)
     assert runners == [
-        ("two_stage_clutter", (), dict(**filtered, density=[], frame_chunk=entry.PIPELINE_FRAME_CHUNK)),
+        ("opw_pipeline", (), filtered),
         ("approximation_benchmark", (), dict(**filtered, family="xdoppler-rc-fmas", interpolation="linear")),
         ("approximation_benchmark", (), dict(**filtered, family="st-sw", interpolation="linear")),
         ("approximation_benchmark", (), dict(**filtered, family="dmas", frame_chunk=128, interpolation="linear")),
@@ -123,9 +123,7 @@ def test_help_before_optional_imports(entry, monkeypatch, capsys):
 
 
 def test_strict_report_rejects_nonfinite_details(entry, runners, monkeypatch, tmp_path):
-    monkeypatch.setitem(
-        sys.modules, "_support.two_stage_clutter", SimpleNamespace(run=lambda **kw: {"bad": float("nan")})
-    )
+    monkeypatch.setitem(sys.modules, "_support.opw_pipeline", SimpleNamespace(run=lambda **kw: {"bad": float("nan")}))
     path = tmp_path / "report.json"
     with pytest.raises(ValueError):
         entry.main(["--output", str(path)])
@@ -136,7 +134,7 @@ def test_real_gpu_all_suites(entry, monkeypatch, tmp_path):
     pytest.importorskip("cupy")
     pytest.importorskip("rcabeam._cuda_impl")
     clutter = importlib.import_module("_support.clutter_benchmark")
-    pipeline = importlib.import_module("_support.two_stage_clutter")
+    pipeline = importlib.import_module("_support.opw_pipeline")
     filters = importlib.import_module("_support.clutter_pipeline")
     approximation = importlib.import_module("_support.approximation_benchmark")
     for module in (clutter, pipeline, filters, approximation):
@@ -178,7 +176,7 @@ def test_real_gpu_all_suites(entry, monkeypatch, tmp_path):
         ["--grid", "3", "--elements", "4", "--angles", "2", "--frames", "7", "--repeat", "1"]
     )
     assert len(comparison["suites"]["clutter"]["filtered"]) == 8
-    assert report["suites"]["pipeline"]["results"]["cases"]["conventional"]["trials"]
+    assert report["suites"]["pipeline"]["trials"]
     assert report["suites"]["dmas"]["frame_chunk"] == 4
     for method in ("xdoppler", "rc_fmas"):
         timings = report["suites"]["xdoppler-rc-fmas"]["methods"][method]["trials_ms"]

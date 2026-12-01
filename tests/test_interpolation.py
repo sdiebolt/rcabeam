@@ -195,8 +195,7 @@ def test_workspace_uses_the_requested_mode():
 
 
 @pytest.mark.cuda_extension
-@pytest.mark.parametrize("method", ["dmas_hybrid", "st_sw_baseband"])
-def test_two_stage_methods_only_support_linear(method):
+def test_hybrid_dmas_only_supports_linear():
     r, q, angles, starts, grid, geom = _scene(2)
     with pytest.raises(ValueError, match="only supports linear"):
-        ensemble_pd_from_channels(r, q, angles, starts, grid, geom, method=method, interpolation="cubic")
+        ensemble_pd_from_channels(r, q, angles, starts, grid, geom, method="dmas_hybrid", interpolation="cubic")

@@ -44,7 +44,7 @@ def test_matches_conventional_dmas():
 @pytest.mark.parametrize("chunk", [1, 5, 128])
 def test_frame_chunk_does_not_change_the_mean(chunk):
     cp = pytest.importorskip("cupy")
-    from rcabeam.dmas_hybrid import HybridDmasWorkspace
+    from rcabeam.dmas.hybrid import HybridDmasWorkspace
 
     (rc, cr), angles, grid, geom = _scene()
     device = [cp.asarray(v) for v in (rc, cr)]
@@ -57,7 +57,7 @@ def test_frame_chunk_does_not_change_the_mean(chunk):
 
 def test_per_angle_start_times_match_scalar():
     cp = pytest.importorskip("cupy")
-    from rcabeam.dmas_hybrid import HybridDmasWorkspace
+    from rcabeam.dmas.hybrid import HybridDmasWorkspace
 
     (rc, cr), angles, grid, geom = _scene()
     device = [cp.asarray(v) for v in (rc, cr)]
@@ -70,7 +70,7 @@ def test_per_angle_start_times_match_scalar():
 
 def test_guards():
     cp = pytest.importorskip("cupy")
-    from rcabeam.dmas_hybrid import HybridDmasWorkspace
+    from rcabeam.dmas.hybrid import HybridDmasWorkspace
 
     (rc, cr), angles, grid, geom = _scene()
     with pytest.raises(ValueError, match="frame chunk"):
@@ -88,7 +88,7 @@ def test_guards():
 def test_affine_iq_on_depth_knots():
     """Broadside control: affine IQ makes linear interpolation exact, so DMAS has a known result."""
     cp = pytest.importorskip("cupy")
-    from rcabeam.dmas_hybrid import HybridDmasWorkspace, _cuda_module, _prepare
+    from rcabeam.dmas.hybrid import HybridDmasWorkspace, _cuda_module, _prepare
 
     # Distinct apertures and frame-dependent complex values expose transpositions,
     # stale tables and accidentally summing the channels before the signed root.

@@ -1,6 +1,52 @@
 // Delay tables for the two independent marginals of DMAS-CCF-ACF.
 #include <cuda_runtime.h>
 
+__device__ float2 add(float2 a, float2 b) {
+  return make_float2(a.x + b.x, a.y + b.y);
+}
+__device__ float2 scale(float2 a, float b) {
+  return make_float2(a.x * b, a.y * b);
+}
+
+// Uniform-grid not-a-knot cubic spline: solve for dz^2 * second derivative.
+// The endpoint condition reduces the first/last interior rows to diagonal 6.
+extern "C" __global__ void spline(
+    const float2 *p, float2 *second, const float *upper, const float *inverse,
+    int nl, int nz, int na, int chunk, int count) {
+  size_t line = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (line >= (size_t)nl * na * chunk || line % chunk >= count) return;
+  size_t stride = (size_t)na * chunk;
+  size_t base = (line / stride) * nz * stride + line % stride;
+  float2 previous = make_float2(0, 0);
+  for (int i = 1; i < nz - 1; ++i) {
+    float2 rhs = scale(add(add(p[base + (i - 1) * stride],
+                              p[base + (i + 1) * stride]),
+                          scale(p[base + i * stride], -2)), 6);
+    if (i != 1 && i != nz - 2) rhs = add(rhs, scale(previous, -1));
+    previous = scale(rhs, inverse[i]);
+    second[base + i * stride] = previous;
+  }
+  for (int i = nz - 3; i >= 1; --i) {
+    previous = add(second[base + i * stride], scale(previous, -upper[i]));
+    second[base + i * stride] = previous;
+  }
+  second[base] = add(scale(second[base + stride], 2), scale(second[base + 2 * stride], -1));
+  second[base + (nz - 1) * stride] = add(scale(second[base + (nz - 2) * stride], 2),
+                                       scale(second[base + (nz - 3) * stride], -1));
+}
+
+__device__ float2 lookup(const float2 *p, const float2 *second, size_t lateral,
+                         int angle, int frame, int na, int nz, int chunk, float position) {
+  int i = (int)floorf(position);
+  if (i < 0 || i >= nz - 1) return make_float2(0, 0);
+  float w = position - i, a = 1 - w;
+  size_t offset = (((size_t)lateral * nz + i) * na + angle) * chunk + frame;
+  size_t stride = (size_t)na * chunk;
+  float2 value = add(scale(p[offset], a), scale(p[offset + stride], w));
+  return add(value, add(scale(second[offset], (a * a * a - a) / 6),
+                        scale(second[offset + stride], (w * w * w - w) / 6)));
+}
+
 __device__ float2 rotate(float2 x, float4 g) {
   return {x.x * g.y - x.y * g.z, x.x * g.z + x.y * g.y};
 }

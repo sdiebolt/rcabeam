@@ -1,15 +1,11 @@
-"""Matched conventional and baseband reconstructions for the napari viewer."""
+"""Matched reconstructions of every method for the napari viewer."""
 
 import numpy as np
 from rich.console import Console
 
-from rcabeam.two_stage import TwoStageOpwWorkspace
-
 from . import probe
-from .approximation import hybrid_dmas as _hybrid
-from .approximation import stsw_maps as _stsw
 from .clutter_scene import clutter_scene
-from .scene import TARGETS, check_volume, ensemble_scene, mean_iq_power, native_maps
+from .scene import TARGETS, check_volume, ensemble_scene, hybrid_dmas, native_maps
 from .viewer import show_volumes
 
 console = Console()
@@ -45,10 +41,8 @@ SCENES = {
     "mixture": "Tissue, blood and noise · unfiltered",
     "filtered": "Tissue, blood and noise · clutter filtered",
 }
-OPW = ("OPW", "Two-stage OPW · 8 samples/λ", "Baseband OPW · one plane", "Baseband OPW · two planes")
-STSW = ("St-SW", "Baseband St-SW · one plane", "Baseband St-SW · two planes")
 DMAS = ("DMAS-CCF-ACF", "Hybrid DMAS · ½ sample")
-WEIGHTS = tuple(f"{name} · weight" for name in STSW)
+WEIGHTS = ("St-SW · weight",)
 
 
 def _channels(scene):
@@ -69,38 +63,18 @@ def _channels(scene):
     return channels, angles, grid, geom
 
 
-def _plane_power(raw, angles, grid, geom, planes):
-    ws = TwoStageOpwWorkspace(
-        raw[0].shape,
-        angles,
-        2e-6,
-        grid,
-        geom,
-        n_planes=planes or 1,
-        samples_per_wavelength=4 if planes else 8,
-        baseband=bool(planes),
-    )
-    return mean_iq_power(ws.reconstruct(*raw))
-
-
 def _volumes(raw, angles, grid, geom, scene, view):
-    if view in ("all", "opw"):
-        yield OPW[0], native_maps(raw, grid, geom, angles, "opw")[0]
-        for planes, name in enumerate(OPW[1:]):
-            yield name, _plane_power(raw, angles, grid, geom, planes)
-    if view in ("all", "st-sw"):
-        weights = []
-        for planes, name in enumerate(STSW):
-            power, weight = _stsw(raw, angles, grid, geom, planes)
-            yield name, power
-            if view == "st-sw":
-                weights.append((WEIGHTS[planes], weight))
-        yield from weights
     if view == "all":
+        yield "OPW", native_maps(raw, grid, geom, angles, "opw")[0]
         yield "XDoppler", native_maps(raw, grid, geom, angles, "xdoppler")[0]
+    if view in ("all", "st-sw"):
+        power, weight = native_maps(raw, grid, geom, angles, "st_sw")
+        yield "St-SW", power
+        if view == "st-sw":
+            yield WEIGHTS[0], weight
     if view in ("all", "dmas"):
         yield DMAS[0], native_maps(raw, grid, geom, angles, "dmas")[0]
-        yield DMAS[1], _hybrid(raw, angles, grid, geom)
+        yield DMAS[1], hybrid_dmas(raw, angles, grid, geom)
     if view == "all":
         yield "RC-FMAS", native_maps(raw, grid, geom, angles, "rc_fmas")[0]
         if scene == "targets":
@@ -113,14 +87,8 @@ def _volumes(raw, angles, grid, geom, scene, view):
 
 def display(volumes, grid, scene, view):
     maps = dict(volumes)
-    peaks = {
-        name: float(maps[group[0]].max())
-        for group in (OPW, STSW, DMAS)
-        if group[0] in maps
-        for name in group
-        if name in maps
-    }
-    layout = {"all": (3, 4), "opw": (2, 2), "st-sw": (2, 3), "dmas": (1, 2)}
+    peaks = {name: float(maps[DMAS[0]].max()) for name in DMAS if DMAS[0] in maps and name in maps}
+    layout = {"all": (2, 4), "st-sw": (1, 2), "dmas": (1, 2)}
     ref = volumes[0][1]
     y = int(np.unravel_index(ref.argmax(), ref.shape)[2])
     show_volumes(

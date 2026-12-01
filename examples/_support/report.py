@@ -16,16 +16,16 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # Warn when the median SM clock under load is this far below the GPU's maximum.
 CLOCK_WARNING_FRACTION = 0.85
 
 APPROXIMATION_LABELS = {
     "xdoppler-rc-fmas": {"xdoppler": "XDoppler", "rc_fmas": "RC-FMAS"},
-    "st-sw": {"conventional": "St-SW", "one_plane": "St-SW one-plane", "two_planes": "St-SW two-plane"},
+    "st-sw": {"conventional": "St-SW"},
     "dmas": {"conventional": "DMAS-CCF-ACF", "hybrid": "DMAS hybrid"},
 }
-APPROXIMATION_ERROR = {"st-sw": "weighted_power", "dmas": "response"}
+APPROXIMATION_ERROR = {"dmas": "response"}
 
 
 @dataclass
@@ -68,13 +68,10 @@ def _failed(method, record):
 
 
 def _pipeline_rows(suite):
-    """Conventional OPW from the pipeline suite; other cases are not benchmarked here."""
-    record = suite.get("results", {}).get("cases", {}).get("conventional")
-    if not record:
-        return []
-    if "skipped" in record or "failed" in record:
-        return [_failed("OPW", record)]
-    trials = record.get("trials", [])
+    """Conventional OPW from the pipeline suite."""
+    if "skipped" in suite or "failed" in suite:
+        return [_failed("OPW", suite)]
+    trials = suite.get("trials", [])
     if not trials:
         return []
     stages = [t.get("stages_ms", {}) for t in trials]
@@ -255,7 +252,7 @@ def _percent(value):
     return "—" if value is None else f"{value:.1%}"
 
 
-ERROR_METRICS = {"PD": "power Doppler", "weighted power": "weighted power (St-SW)", "response": "response (DMAS)"}
+ERROR_METRICS = {"PD": "power Doppler", "response": "response (DMAS)"}
 
 
 def _error_cell(row):

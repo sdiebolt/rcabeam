@@ -1,4 +1,4 @@
-"""Compare conventional, two-stage and baseband beamformers in napari."""
+"""Compare the beamformers in napari."""
 
 import argparse
 
@@ -13,7 +13,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--view",
-        choices=("all", "opw", "st-sw", "dmas"),
+        choices=("all", "st-sw", "dmas"),
         help="Show all methods (default) or focus on one family. The St-SW view includes similarity weights.",
     )
     files = parser.add_mutually_exclusive_group()

@@ -2,6 +2,15 @@
 
 Approximates conventional DMAS-CCF-ACF. Experimental: quality on acquired data
 has not been validated.
+
+The aperture-sum marginal is beamformed on one reference elevation plane per aperture and
+extrapolated to the other elevations with the dual-stage row-column mapping of Præsius, Jørgensen
+and Jensen, "Real-Time Full-Volume Row-Column Imaging", IEEE TUFFC 72(1), 2025,
+https://doi.org/10.1109/TUFFC.2024.3509683. That mapping is
+derived for defocused emissions; for plane waves it grows less accurate away from the reference
+plane (about 0.3 wavelengths of path error at 15 MHz and ±4 mm elevation), which is part of this
+method's error. The same extrapolation applied to OPW was no faster than OPW with 20-25% blood IQ
+error on the benchmark scene, so only this DMAS use of it is kept.
 """
 
 from operator import index
@@ -10,15 +19,74 @@ from pathlib import Path
 import cupy as cp
 import numpy as np
 
-from rcabeam import two_stage
+SAMPLES_PER_WAVELENGTH = 4  # Baseband reference planes are smooth, so far fewer samples than RF suffice.
+
+
+def _plane_layout(axis):
+    """One reference plane at the centre of the axis, and each coordinate's offset from it."""
+    center = np.float32((float(axis.min()) + float(axis.max())) / 2)
+    return np.array([center], np.float32), np.zeros(len(axis), np.int32), axis - center
+
+
+def _plan(shape, angles, t_start, grid, geom):
+    """Validate the acquisition and build the reference-plane layout and padded depth axis."""
+    if len(shape) != 4 or any(index(n) < 1 for n in shape) or shape[0] < 2:
+        raise ValueError("Expected nonempty (samples, channels, angles, frames), samples >=2")
+    shape = tuple(index(n) for n in shape)
+    if len(grid) != 3 or any(np.ndim(v) != 1 or not len(v) for v in (*grid, angles, geom.x_el, geom.y_el)):
+        raise ValueError("Grid, angles and elements must be nonempty vectors")
+    axes = tuple(np.array(v, dtype=np.float32, copy=True) for v in grid)
+    angles = np.array(angles, dtype=np.float32, copy=True)
+    elements = tuple(np.array(v, dtype=np.float32, copy=True) for v in (geom.x_el, geom.y_el))
+    if len(angles) != shape[2] or any(len(v) != shape[1] for v in elements):
+        raise ValueError("Geometry must match channel and angle dimensions")
+    starts = np.array(np.broadcast_to(np.asarray(t_start, dtype=np.float32), angles.shape), copy=True)
+    fn = -1.0 if geom.fnumber is None else geom.fnumber
+    constants = np.asarray([geom.c, geom.fs, geom.f_demod, fn], dtype=np.float32)
+    if not all(np.isfinite(v).all() for v in (*axes, angles, *elements, starts, constants)):
+        raise ValueError("Geometry and sampling must be finite")
+    if min(constants[:3]) <= 0 or (geom.fnumber is not None and fn <= 0):
+        raise ValueError("Require positive c/fs/carrier/F-number")
+    if np.any(axes[1] <= 0) or np.any(np.abs(angles) >= np.pi / 2):
+        raise ValueError("Require positive depths and steering angles strictly within +/-pi/2")
+    x, z, y = axes
+    layouts = [_plane_layout(axis) for axis in (x, y)]
+    slopes = np.tan(angles / 2)
+    shifts = np.concatenate([(offset[:, None] * slopes).ravel() for _, _, offset in layouts])
+    dz = np.float32(geom.c / geom.f_demod / SAMPLES_PER_WAVELENGTH)
+    if not np.isfinite(dz) or dz <= 0:
+        raise ValueError("Reference-depth spacing is not representable in float32")
+    z0 = np.float32(z.min() + shifts.min() - 2 * dz)
+    end = float(z.max() + shifts.max() + 2 * dz)
+    if not np.isfinite([z0, end]).all():
+        raise ValueError("Mapped reference depths must be finite")
+    if z0 <= 0:
+        raise ValueError("Mapped reference planes reach nonpositive depths; reduce steering/FoV or increase depth")
+    npz = int(np.ceil((end - z0) / dz)) + 1
+    if max(*shape, *(len(v) for v in axes), npz) > np.iinfo(np.int32).max:
+        raise ValueError("Plane dimensions must fit signed int32")
+    plane_z = z0 + np.arange(npz, dtype=np.float32) * dz
+    return angles, starts, axes, elements, layouts, slopes, plane_z
+
+
+def _spline_factors(n):
+    """Thomas factors for uniform not-a-knot spline, including endpoint rows."""
+    upper, inverse = np.zeros(n, np.float32), np.zeros(n, np.float32)
+    inverse[1] = inverse[-2] = 1 / 6
+    for i in range(2, n - 2):
+        inverse[i] = 1 / (4 - upper[i - 1])
+        upper[i] = inverse[i]
+    return upper, inverse
+
+
+def _reference_wavenumbers(angles, geom):
+    k = 2 * np.pi * geom.f_demod / geom.c
+    theta = angles.astype(np.float64)
+    return k * (1 + np.cos(theta)), k * np.sin(theta)
 
 
 def _cuda_module():
-    return cp.RawModule(
-        code=Path(two_stage.__file__).with_suffix(".cu").read_text()
-        + "\n"
-        + Path(__file__).with_name("dmas_hybrid.cu").read_text()
-    )
+    return cp.RawModule(code=Path(__file__).with_name("hybrid.cu").read_text())
 
 
 def _pack(raw):
@@ -39,13 +107,11 @@ def _delay_table(kernel, packed, coefficients, first, depth, knots, step, inner)
 
 
 def _plane_geometry(shape, grid, geom, angles, t_start):
-    (_, a, starts, axes, elements, layouts, slopes, knots, _) = two_stage._plan(
-        shape, angles, t_start, grid, geom, 4, 1, True
-    )
+    a, starts, axes, elements, layouts, slopes, knots = _plan(shape, angles, t_start, grid, geom)
     x, z, y = axes
 
     device_knots = cp.asarray(knots)
-    kz, ku = two_stage._reference_wavenumbers(a, geom)
+    kz, ku = _reference_wavenumbers(a, geom)
     plan = []
     for v, u, el, (centers, _, offset) in zip((x, y), (y, x), elements, layouts[::-1], strict=True):
         d = cp.asarray(v)[:, None, None] - cp.asarray(el)[:, None]
@@ -74,7 +140,7 @@ def _prepare(shape, grid, geom, angles, t_start, step, slab, mod, cubic=False):
     channel, angle_plane, spline, finish = (
         mod.get_function(k) for k in ("channel_table", "angle_plane", "spline", "finish_hybrid")
     )
-    upper, inv = map(cp.asarray, two_stage._spline_factors(nk))
+    upper, inv = map(cp.asarray, _spline_factors(nk))
     tables_rx = []
     anchors = []
     slab_sizes = []

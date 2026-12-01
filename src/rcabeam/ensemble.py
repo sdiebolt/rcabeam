@@ -10,7 +10,7 @@ from numpy.typing import NDArray
 
 from rcabeam.sim import Interpolation, RCAGeometry, _scan_coords, check_interpolation
 
-Method = Literal["opw", "xdoppler", "rc_fmas", "dmas", "dmas_hybrid", "st_sw", "st_sw_baseband"]
+Method = Literal["opw", "xdoppler", "rc_fmas", "dmas", "dmas_hybrid", "st_sw"]
 IQStorage = Literal["float32", "float16"]
 _METHODS = {"opw": 0, "xdoppler": 1, "rc_fmas": 2, "dmas": 3, "st_sw": 4, "apertures": 5}
 
@@ -165,13 +165,10 @@ def ensemble_pd_from_channels(
         Geometry and demodulation parameters.
     method
         Independent beamformer: OPW, XDoppler, RC-FMAS, DMAS-CCF-ACF, or St-SW.
-        `st_sw` uses conventional channel delays. `st_sw_baseband` approximates
-        the per-angle signals using one baseband plane at four samples per wavelength.
         `dmas_hybrid` approximates DMAS-CCF-ACF with half-sample delay tables
         and axial cubic splines; it requires float32 IQ storage.
     k
-        Interleaved angle subsets for St-SW. Conventional St-SW supports 2 to 4,
-        and the baseband path supports 2.
+        Interleaved angle subsets for St-SW, 2 to 4.
     frame_chunk
         Frames per batch for `dmas_hybrid`, bounding its device scratch memory.
     timings
@@ -186,8 +183,7 @@ def ensemble_pd_from_channels(
     interpolation
         Fast-time interpolation of the channel IQ: `nearest`, `linear` (default) or
         `cubic` (Catmull-Rom). Every mode accepts the same samples; cubic taps beyond
-        either end repeat the nearest valid sample. The two-stage based methods
-        `st_sw_baseband` and `dmas_hybrid` only support `linear`.
+        either end repeat the nearest valid sample. `dmas_hybrid` only supports `linear`.
 
     Returns
     -------
@@ -209,8 +205,8 @@ def ensemble_pd_from_channels(
     before power reduction. For XDoppler, filter both outputs of
     `beamform_apertures` before forming their complex cross-product.
     """
-    if method in ("dmas_hybrid", "st_sw_baseband") and interpolation != "linear":
-        raise ValueError(f"{method} only supports linear interpolation")
+    if method == "dmas_hybrid" and interpolation != "linear":
+        raise ValueError("dmas_hybrid only supports linear interpolation")
     if method == "dmas_hybrid":
         if iq_storage != "float32":
             raise ValueError("Hybrid DMAS requires float32 IQ storage")
@@ -218,7 +214,7 @@ def ensemble_pd_from_channels(
             raise ValueError("RC and CR channel shapes must match")
         import cupy as cp
 
-        from rcabeam.dmas_hybrid import HybridDmasWorkspace
+        from rcabeam.dmas.hybrid import HybridDmasWorkspace
 
         workspace = HybridDmasWorkspace(rc.shape, angles, t_start, grid, geom, frame_chunk=frame_chunk)
         host = [np.ascontiguousarray(raw, dtype=np.complex64) for raw in (rc, cr)]
@@ -230,26 +226,6 @@ def ensemble_pd_from_channels(
             cp.cuda.Stream.null.synchronize()
             timings["raw_upload_seconds"] = perf_counter() - start
         return cp.asnumpy(workspace.reconstruct(*gpu))
-    if method == "st_sw_baseband":
-        if k != 2 or iq_storage != "float32":
-            raise ValueError("Baseband St-SW requires k=2 and float32 IQ storage")
-        if rc.shape != cr.shape:
-            raise ValueError("RC and CR channel shapes must match")
-        import cupy as cp
-
-        from rcabeam.two_stage import TwoStageStswWorkspace
-
-        workspace = TwoStageStswWorkspace(rc.shape, angles, t_start, grid, geom)
-        host = [np.ascontiguousarray(raw, dtype=np.complex64) for raw in (rc, cr)]
-        gpu = [cp.empty(raw.shape, cp.complex64) for raw in host]
-        start = perf_counter()
-        for device, source in zip(gpu, host, strict=True):
-            device.set(source)
-        if timings is not None:
-            cp.cuda.Stream.null.synchronize()
-            timings["raw_upload_seconds"] = perf_counter() - start
-        _, power = workspace.reconstruct(*gpu)
-        return cp.asnumpy(power)
     return _run(rc, cr, angles, t_start, grid, geom, method, k, False, timings, iq_storage, interpolation)[0]
 
 

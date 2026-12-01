@@ -47,11 +47,11 @@ def test_entrypoint_help_and_invalid_selection(examples, monkeypatch, capsys, na
     def reject_import(name):
         raise AssertionError(f"Top-level help must not import optional suite {name}")
 
-    module = "_support.rca_visualization" if name == "visualize" else "_support.rca_benchmark"
+    module = "_support.rca_visualization" if name == "visualize" else "_support.opw_pipeline"
     monkeypatch.setitem(sys.modules, module, SimpleNamespace(main=reject_import))
     with pytest.raises(SystemExit, match="0"):
         entry.main(["--help"])
-    assert ("two-stage" if name == "visualize" else "SVD channel") in capsys.readouterr().out
+    assert ("napari" if name == "visualize" else "SVD channel") in capsys.readouterr().out
     with pytest.raises(SystemExit, match="2"):
         entry.main(["missing"])
 
@@ -127,3 +127,11 @@ def test_example_scripts():
         "visualize.py",
         "storage_estimate.py",
     }
+
+
+@pytest.mark.parametrize("volume", [np.zeros((2, 2)), np.full((2, 2, 2), np.nan)])
+def test_invalid_volumes_abort(examples, volume):
+    from _support.scene import check_volume
+
+    with pytest.raises(ValueError, match="finite canonical"):
+        check_volume(volume, (2, 2, 2))

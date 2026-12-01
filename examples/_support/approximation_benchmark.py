@@ -10,10 +10,9 @@ import numpy as np
 from rcabeam.gpu_clutter import svd_clutter_filter
 
 from . import probe
-from .approximation import hybrid_dmas, stsw_maps
 from .clutter_scene import clutter_scene
 from .gpu_monitor import monitor_gpu
-from .scene import TARGETS, native_maps
+from .scene import TARGETS, hybrid_dmas, native_maps
 
 
 def run(
@@ -34,10 +33,7 @@ def run(
     raw = scene.channels()
     axes, geom, steering = scene.grid, scene.geom, scene.angles
     if family == "st-sw":
-        methods = {
-            name: lambda data, n=n: stsw_maps(data, steering, axes, geom, n, interpolation)
-            for n, name in enumerate(("conventional", "one_plane", "two_planes"))
-        }
+        methods = {"conventional": lambda data: native_maps(data, axes, geom, steering, "st_sw", interpolation)}
     elif family == "dmas":
         methods = {
             "conventional": lambda data: (native_maps(data, axes, geom, steering, "dmas", interpolation)[0],),
@@ -83,27 +79,14 @@ def run(
                 trials[name].append(elapsed)
                 stages[name]["upload_ms"].append((uploaded - begin) * 1000)
                 stages[name]["filter_ms"].append((filtered_at - uploaded) * 1000)
-    labels = ("weighted_power", "weights") if family == "st-sw" else ("response",)
     results = {}
     for name, times in trials.items():
-        if family == "xdoppler-rc-fmas":
-            results[name] = dict(median_ms=median(times), trials_ms=times, stages_ms=stages[name])
-            continue
-        errors = {}
-        for label, value, ref in zip(labels, warm[name], warm["conventional"], strict=True):
-            reference = ref.astype(np.float64)
+        metrics = dict(median_ms=median(times), trials_ms=times, stages_ms=stages[name])
+        if family == "dmas":
+            reference = warm["conventional"][0].astype(np.float64)
             norm = np.linalg.norm(reference)
-            errors[label] = float(np.linalg.norm(value - reference) / norm) if norm else None
-        metrics = dict(median_ms=median(times), trials_ms=times, stages_ms=stages[name], relative_l2=errors)
-        if family == "st-sw":
-            reference_power, reference_weights = warm["conventional"]
-            weights = warm[name][1]
-            bright = reference_power >= 0.01 * reference_power.max()
-            metrics["bright_weight_mean_absolute_error"] = float(
-                np.abs(weights[bright] - reference_weights[bright]).mean()
-            )
-        else:
-            reference = warm["conventional"][0]
+            error = float(np.linalg.norm(warm[name][0] - reference) / norm) if norm else None
+            metrics["relative_l2"] = {"response": error}
             peaks = []
             for point, _ in TARGETS:
                 indices = [np.argmin(abs(axis - pos)) for axis, pos in zip(axes, point, strict=True)]

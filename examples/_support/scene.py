@@ -1,9 +1,5 @@
 """Shared five-target acquisition and reconstruction helpers for the examples."""
 
-from functools import cache
-from time import perf_counter
-from typing import Literal
-
 import numpy as np
 
 from rcabeam.ensemble import Method
@@ -19,9 +15,8 @@ TARGETS = [
     ((2.6e-3, 7.2e-3, 2.5e-3), 0.5),
 ]
 
-METHODS: dict[Method | Literal["two_stage"], str] = {
+METHODS: dict[Method, str] = {
     "opw": "OPW",
-    "two_stage": "Two-stage OPW",
     "xdoppler": "XDoppler",
     "rc_fmas": "RC-FMAS",
     "st_sw": "St-SW",
@@ -61,45 +56,14 @@ def ensemble_scene(grid_size, elements, angle_count, frames, sampling_mode=probe
     return raw, angles, grid, geom
 
 
-def two_stage_power(raw, angles, grid, geom, timings=None):
-    """Allocate, upload, reconstruct and download unfiltered two-stage power."""
+def hybrid_dmas(raw, angles, grid, geom, *, frame_chunk=32):
+    """Host map of the hybrid DMAS-CCF-ACF response from device channel data."""
     import cupy as cp
 
-    from rcabeam.two_stage import TwoStageOpwWorkspace
+    from rcabeam.dmas.hybrid import HybridDmasWorkspace
 
-    workspace = TwoStageOpwWorkspace(raw[0].shape, angles, 2e-6, grid, geom)
-    gpu = [cp.empty(v.shape, cp.complex64) for v in raw]
-    cp.cuda.Stream.null.synchronize()
-    start = perf_counter()
-    for device, host in zip(gpu, raw, strict=True):
-        device.set(host)
-    cp.cuda.Stream.null.synchronize()
-    if timings is not None:
-        timings["raw_upload_seconds"] = perf_counter() - start
-    return mean_iq_power(workspace.reconstruct(*gpu))
-
-
-@cache
-def power_kernel():
-    """CuPy reduction shared by RCA and matrix reconstruction examples."""
-    import cupy as cp
-
-    return cp.ReductionKernel(
-        "complex64 x",
-        "float32 y",
-        "x.real()*x.real()+x.imag()*x.imag()",
-        "a+b",
-        "y = a / (_in_ind.size() / _out_ind.size())",
-        "0",
-        "benchmark_mean_power",
-    )
-
-
-def mean_iq_power(iq):
-    """Download a power volume after reducing frames on the GPU."""
-    import cupy as cp
-
-    return cp.asnumpy(power_kernel()(iq, axis=-1))
+    workspace = HybridDmasWorkspace(raw[0].shape, angles, 2e-6, grid, geom, frame_chunk=frame_chunk)
+    return cp.asnumpy(workspace.reconstruct(*raw))
 
 
 def native_maps(raw, grid, geom, angles, method, interpolation="linear"):

@@ -25,11 +25,12 @@ Select one with `method=`; each takes RC and CR channel data.
 | `"xdoppler"` | RC and CR compounded separately; power is `abs(mean(rc * conj(cr)))` over frames. |
 | `"rc_fmas"` | Signed square root of each angle's channel sum before compounding, then RC × CR. |
 | `"st_sw"` | XDoppler weighted by spatiotemporal similarity between 2–4 interleaved angle subsets. |
-| `"st_sw_baseband"` | Faster approximation of two-subset St-SW. |
 | `"dmas"` | DMAS-CCF-ACF; returns the mean of its real weighted response, not power. |
-| `"dmas_hybrid"` | Faster approximation of DMAS-CCF-ACF using half-sample delay tables and axial cubic splines. |
+| `"dmas_hybrid"` | Faster approximation of DMAS-CCF-ACF using half-sample delay tables and axial cubic splines (`rcabeam.dmas.hybrid`). |
 
-Approximate methods are experimental and unvalidated on acquired data. `rcabeam.two_stage` also provides an approximate OPW (about 7.7% power error on the benchmark scene).
+`dmas_hybrid` is an approximation, experimental and unvalidated on acquired data.
+
+**Dual-stage extrapolation.** `dmas_hybrid` beamforms one reference elevation plane per aperture and extrapolates it with the row-column mapping of [Præsius et al., IEEE TUFFC 72(1), 2025](https://doi.org/10.1109/TUFFC.2024.3509683). That mapping is derived for defocused emissions. For plane waves its path error grows away from the reference plane (about 0.3 wavelengths at 15 MHz and ±4 mm elevation), which is part of this method's error. The same idea applied to OPW was no faster than OPW (the per-depth receive apertures force each plane to be recomputed about 12 times) and gave 20–25% blood IQ error on the benchmark scene, so a two-stage OPW and St-SW were removed.
 
 ## Usage
 
@@ -45,19 +46,17 @@ iq = beamform_ensemble(rc, cr, angles, t_start, (x, z, y), geom)  # adds a frame
 
 - **Clutter filtering:** `svd_clutter_filter(iq, rank_start=...)` before `power_doppler`. For XDoppler, filter the separate RC/CR ensembles from `beamform_apertures`, then take `abs(mean(r * q.conj(), axis=-1))`. GPU filters are in `rcabeam.gpu_clutter`.
 - **Interpolation:** `interpolation="linear"` (default), `"nearest"` or `"cubic"` (Catmull-Rom) sets how channel IQ is interpolated in fast time. Cubic is about 1.5x slower and much more accurate when the IQ rate is close to the signal bandwidth; `examples/benchmark_interpolation.py` quantifies this.
-- **int16 input:** `OpwWorkspace.pack_int16` takes Verasonics BS-mode data, interleaved int16 `(I, Q)` shaped `(samples, channels, angles, frames, 2)`, and converts it to `I - jQ` on the GPU, halving the transfer. rcabeam takes I and Q as simultaneous, but the BS modes output them from two successive RF samples, so Q is acquired a quarter carrier period after I. This assumes the envelope changes slowly over that quarter period: accurate near the carrier, less so at the edges of a wide band. In a power Doppler simulation with an 80 % bandwidth pulse it changed the absolute map by about 15 % and the relative activation by well under 1 % (median); this is from simulation, not recorded data.
+- **int16 input:** `OpwWorkspace.pack_int16` takes Verasonics BS-mode data, interleaved int16 `(I, Q)` shaped `(samples, channels, angles, frames, 2)`, and converts it to `I - jQ` on the GPU, halving the transfer. I and Q are taken as simultaneous, but the BS modes sample Q a quarter carrier period after I; see `rcabeam.iq` for what this assumes and how large the effect was in simulation.
 - **Repeated acquisitions:** `rcabeam.gpu.OpwWorkspace` reuses device buffers. Native callers can use the [C API](include/rcabeam.h).
 
 ## Examples
 
 ```bash
-uv run --no-sync examples/benchmark.py --output after.json   # time all methods and save a report
+uv run --no-sync examples/benchmark.py --output after.json   # full pipeline (upload, SVD filter, beamform) of every method
 uv run --no-sync examples/benchmark.py --compare before.json after.json   # per-method changes, no GPU needed
-uv run --no-sync examples/visualize.py   # five point targets in napari
+uv run --no-sync examples/benchmark_clutter.py   # GPU clutter filters against the SVD reference
+uv run --no-sync examples/benchmark_interpolation.py   # interpolation error against the IQ sampling rate
+uv run --no-sync examples/visualize.py   # all methods in napari
 ```
 
-Use `--help` on any script for options.
-
-## Citing
-
-Cite the archived version you used; see [CITATION.cff](CITATION.cff).
+Use `--help` on any script for options. Benchmarks use a synthetic RC15gV scene and need a GPU with several GiB free; on a 12 GiB card, close other GPU programs first.
