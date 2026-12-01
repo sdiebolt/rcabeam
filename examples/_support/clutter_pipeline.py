@@ -1,5 +1,6 @@
 """SVD128 reference versus direct SVD64 and optimized Gram in two precisions."""
 
+import gc
 from time import perf_counter
 from typing import Literal
 
@@ -15,7 +16,8 @@ from .gpu_monitor import monitor_gpu
 VARIANTS = ("svd128", "svd64", "gram128", "gram64")
 
 
-def filtered_opw(
+def _filtered_opw(
+    pool,
     raw,
     scene,
     *,
@@ -40,7 +42,6 @@ def filtered_opw(
     if density is not None and (not np.isfinite(density) or density < 2):
         raise ValueError("Density must be finite and >=2")
     start, stop = _rank_interval(raw[0].shape[-1], rank_start, rank_stop)
-    pool = cp.cuda.MemoryPool()
     peak_bytes = 0
 
     def allocate(size):
@@ -153,6 +154,23 @@ def _power_error(actual, expected):
         "relative_l2": float(np.linalg.norm(difference) / norm) if norm else float(np.linalg.norm(difference)),
         "peak_relative_max": float(np.max(np.abs(difference)) / peak) if peak else float(np.max(np.abs(difference))),
     }
+
+
+def filtered_opw(*args, **kwargs):
+    """Run `_filtered_opw` on a private CuPy pool that is emptied even when the pipeline fails.
+
+    CuPy never returns a dropped pool's cached blocks to the driver, so a pipeline that ran out of
+    memory used to leak everything it had allocated, and every later pipeline then ran out of memory too.
+    The traceback is dropped before the pool is emptied because its frames still reference the arrays.
+    """
+    pool = cp.cuda.MemoryPool()
+    try:
+        return _filtered_opw(pool, *args, **kwargs)
+    except (cp.cuda.memory.OutOfMemoryError, np.linalg.LinAlgError) as error:
+        failure = error.with_traceback(None)
+    gc.collect()
+    pool.free_all_blocks()
+    raise failure
 
 
 def compare_filters(raw, scene, sampled_iq, sample_grid, *, rank_start, rank_stop, repeat, bus):
