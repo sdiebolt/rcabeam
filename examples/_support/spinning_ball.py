@@ -6,46 +6,101 @@ after I, and ``ideal-15`` and ``ideal-30`` demodulate by mixing and lowpass filt
 """
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 
 import numpy as np
 from rich.table import Table
 
-from rcabeam import RCAGeometry, beamform_ensemble
+from rcabeam import RCAGeometry, beamform_ensemble, ensemble_pd_from_channels
 
 from . import probe
-from .field_ii import SOUND_SPEED, Ball, Sequence, iq_from_rf, kasai_axial_velocity
+from .field_ii import SOUND_SPEED, Ball, Sequence, Tissue, iq_from_rf, kasai_axial_velocity
 
-MODES = ("ideal-30", "ideal-15", "bs100bw")
+MODES = ("ideal-15", "bs100bw")  # ``ideal-30`` is also available; it keeps twice the noise bandwidth.
+METHODS = {
+    "opw": "OPW",
+    "xdoppler": "XDoppler",
+    "rc_fmas": "RC-FMAS",
+    "st_sw": "St-SW",
+    "dmas": "DMAS-CCF-ACF",
+    "dmas_hybrid": "DMAS hybrid",
+}
+REFERENCE_MODE = "ideal-15"
 EVALUATION_RADIUS = 0.7  # Fraction of the ball radius scored; the point-spread function blurs the edge.
 
 
-def save(path, ball: Ball, sequence: Sequence, rc, cr, t_start):
+@dataclass(frozen=True)
+class Recording:
+    """Simulated RF: the moving ball (samples, channels, angles, frames) and optional static tissue (samples, channels, angles)."""
+
+    ball: Ball
+    sequence: Sequence
+    rc: np.ndarray
+    cr: np.ndarray
+    t_start: float
+    tissue: Tissue | None = None
+    tissue_rc: np.ndarray | None = None
+    tissue_cr: np.ndarray | None = None
+
+
+def _plain(value):
+    return {k: tuple(v) if isinstance(v, list) else v for k, v in value.items()}
+
+
+def save(path, recording: Recording):
     """Write the RF and the parameters that generated it."""
-    meta = json.dumps(dict(ball=asdict(ball), sequence=asdict(sequence)))
-    np.savez(path, rc=rc, cr=cr, t_start=t_start, meta=meta)
+    meta = dict(ball=asdict(recording.ball), sequence=asdict(recording.sequence))
+    arrays = {}
+    if recording.tissue is not None:
+        meta["tissue"] = asdict(recording.tissue)
+        arrays = dict(tissue_rc=recording.tissue_rc, tissue_cr=recording.tissue_cr)
+    np.savez(path, rc=recording.rc, cr=recording.cr, t_start=recording.t_start, meta=json.dumps(meta), **arrays)
 
 
-def load(path):
-    """Read ``save`` output: ``(ball, sequence, rc, cr, t_start)``."""
+def load(path) -> Recording:
+    """Read ``save`` output."""
     with np.load(path, allow_pickle=False) as data:
         meta = json.loads(str(data["meta"]))
-        ball = Ball(**{k: tuple(v) if isinstance(v, list) else v for k, v in meta["ball"].items()})
-        sequence = Sequence(**{k: tuple(v) if isinstance(v, list) else v for k, v in meta["sequence"].items()})
-        return ball, sequence, data["rc"], data["cr"], float(data["t_start"])
+        tissue = Tissue(**_plain(meta["tissue"])) if "tissue" in meta else None
+        return Recording(
+            Ball(**_plain(meta["ball"])),
+            Sequence(**_plain(meta["sequence"])),
+            data["rc"],
+            data["cr"],
+            float(data["t_start"]),
+            tissue,
+            data["tissue_rc"] if tissue else None,
+            data["tissue_cr"] if tissue else None,
+        )
 
 
-def add_noise(rc, cr, snr_db, seed=0):
-    """Add white RF noise at a signal-to-noise ratio of the mean RF power; the same noise is used by every mode."""
+def total_rf(recording: Recording, snr_db, seed=0):
+    """Ball, tissue and white RF noise summed; the noise sits ``snr_db`` below the mean power of the ball's own RF.
+
+    The same noise is used by every acquisition mode. Returns ``(rc, cr)``.
+    """
+    rc, cr = recording.rc, recording.cr
+    if recording.tissue is not None:
+        rc = rc + recording.tissue_rc[..., None]
+        cr = cr + recording.tissue_cr[..., None]
     if snr_db is None:
         return rc, cr
-    power = float(np.mean(np.concatenate([rc.ravel(), cr.ravel()]) ** 2))
+    power = float(np.mean(np.concatenate([recording.rc.ravel(), recording.cr.ravel()]) ** 2))
     sigma = np.sqrt(power / 10 ** (snr_db / 10))
     rng = np.random.default_rng(seed)
     return tuple((v + sigma * rng.standard_normal(v.shape)).astype(np.float32) for v in (rc, cr))
 
 
-def volume_grid(ball: Ball, step=0.05e-3, half_extent=1.6):
+def tissue_to_blood_db(recording: Recording):
+    """Mean RF power of the tissue relative to the ball's, in dB."""
+    if recording.tissue is None:
+        return None
+    tissue = np.mean(np.concatenate([recording.tissue_rc.ravel(), recording.tissue_cr.ravel()]) ** 2)
+    ball = np.mean(np.concatenate([recording.rc.ravel(), recording.cr.ravel()]) ** 2)
+    return float(10 * np.log10(tissue / ball))
+
+
+def volume_grid(ball: Ball, step=0.05e-3, half_extent=2.2):
     """Imaging grid ``(x, z, y)`` around the ball, ``half_extent`` radii to each side."""
     half = half_extent * ball.radius
     count = round(2 * half / step) + 1
@@ -53,86 +108,201 @@ def volume_grid(ball: Ball, step=0.05e-3, half_extent=1.6):
     return axis(ball.center[0]), axis(ball.center[2]), axis(ball.center[1])
 
 
-def reconstruct(rc, cr, t_start, sequence: Sequence, mode, grid, *, fnumber=1.0):
-    """Beamformed IQ ``(x, z, y, frames)`` of one acquisition mode."""
+def _geometry(rate, fnumber=1.0):
+    pos = (np.arange(probe.ELEMENTS) - (probe.ELEMENTS - 1) / 2) * probe.PITCH_M
+    return RCAGeometry(x_el=pos, y_el=pos, fs=rate, f_demod=probe.CENTER_HZ, fnumber=fnumber, c=SOUND_SPEED)
+
+
+def clutter_filter(iq_rc, iq_cr, rank_start):
+    """Remove the first ``rank_start`` temporal singular components of both apertures' channel IQ, jointly."""
+    import cupy as cp
+
+    from rcabeam.gpu_clutter import svd_clutter_filter
+
+    filtered = svd_clutter_filter(
+        (cp.asarray(iq_rc), cp.asarray(iq_cr)), rank_start=rank_start, method="svd", precision="complex64"
+    )
+    return tuple(np.ascontiguousarray(cp.asnumpy(v)) for v in filtered)
+
+
+def acquire(rc, cr, t_start, mode, clutter_rank=0):
+    """IQ of both apertures for one acquisition mode (optionally clutter filtered), contiguous, with its rate."""
     iq_rc, rate = iq_from_rf(rc, t_start, mode)
     iq_cr, _ = iq_from_rf(cr, t_start, mode)
-    pos = (np.arange(probe.ELEMENTS) - (probe.ELEMENTS - 1) / 2) * probe.PITCH_M
-    geom = RCAGeometry(x_el=pos, y_el=pos, fs=rate, f_demod=probe.CENTER_HZ, fnumber=fnumber, c=SOUND_SPEED)
+    if clutter_rank:
+        iq_rc, iq_cr = clutter_filter(iq_rc, iq_cr, clutter_rank)
+    return np.ascontiguousarray(iq_rc), np.ascontiguousarray(iq_cr), rate
+
+
+def reconstruct(rc, cr, t_start, sequence: Sequence, mode, grid, *, fnumber=1.0):
+    """Beamformed OPW IQ ``(x, z, y, frames)`` of one acquisition mode."""
+    iq_rc, iq_cr, rate = acquire(rc, cr, t_start, mode)
     return beamform_ensemble(
-        np.ascontiguousarray(iq_rc),
-        np.ascontiguousarray(iq_cr),
-        sequence.angles,
-        sequence.arrival_start(t_start),
-        grid,
-        geom,
+        iq_rc, iq_cr, sequence.angles, sequence.arrival_start(t_start), grid, _geometry(rate, fnumber)
     )
 
 
-def score(iq, ball: Ball, sequence: Sequence, grid):
-    """Velocity and power errors of one reconstruction inside the evaluated part of the ball."""
+def power_maps(rc, cr, t_start, sequence: Sequence, mode, grid, *, methods=tuple(METHODS), fnumber=1.0, clutter_rank=0):
+    """Frame-reduced map of every method for one acquisition mode, plus the OPW IQ for velocity estimation.
+
+    XDoppler and St-SW return power, RC-FMAS the magnitude of its frame-mean cross-product, and DMAS a signed
+    response, so the scales differ between methods; compare them through the normalized scores below.
+    """
+    iq_rc, iq_cr, rate = acquire(rc, cr, t_start, mode, clutter_rank)
+    geom, start, angles = _geometry(rate, fnumber), sequence.arrival_start(t_start), sequence.angles
+    maps = {}
+    iq = beamform_ensemble(iq_rc, iq_cr, angles, start, grid, geom)
+    for method in methods:
+        if method == "opw":
+            maps[method] = np.mean(np.abs(iq) ** 2, axis=-1)
+        else:
+            maps[method] = ensemble_pd_from_channels(iq_rc, iq_cr, angles, start, grid, geom, method=method)
+    return maps, iq
+
+
+def _regions(ball: Ball, grid):
     x, z, y = grid
     gx, gz, gy = np.meshgrid(x, z, y, indexing="ij")
-    inside = ((gx - ball.center[0]) ** 2 + (gy - ball.center[1]) ** 2 + (gz - ball.center[2]) ** 2) <= (
-        EVALUATION_RADIUS * ball.radius
-    ) ** 2
+    radius = np.sqrt((gx - ball.center[0]) ** 2 + (gy - ball.center[1]) ** 2 + (gz - ball.center[2]) ** 2)
+    return gx, gy, gz, radius
+
+
+def score_velocity(iq, ball: Ball, sequence: Sequence, grid):
+    """Axial-velocity errors of an IQ ensemble inside the evaluated part of the ball."""
+    gx, gy, _gz, radius = _regions(ball, grid)
+    inside = radius <= EVALUATION_RADIUS * ball.radius
     truth = ball.axial_velocity(gx, gy)
     velocity = kasai_axial_velocity(iq, sequence.prf_hz)
-    power = np.mean(np.abs(iq) ** 2, axis=-1)
     error = (velocity - truth)[inside]
-    slope = np.polyfit(truth[inside], velocity[inside], 1)[0]
-    outside = ~inside & (
-        ((gx - ball.center[0]) ** 2 + (gy - ball.center[1]) ** 2 + (gz - ball.center[2]) ** 2) > (2 * ball.radius) ** 2
-    )
     return dict(
         bias_mm_s=float(error.mean() * 1e3),
         rmse_mm_s=float(np.sqrt(np.mean(error**2)) * 1e3),
         correlation=float(np.corrcoef(truth[inside], velocity[inside])[0, 1]),
-        slope=float(slope),
-        power_inside=float(power[inside].mean()),
-        contrast_db=float(10 * np.log10(power[inside].mean() / power[outside].mean())),
+        slope=float(np.polyfit(truth[inside], velocity[inside], 1)[0]),
         velocity=velocity,
-        power=power,
     )
 
 
-def run(rc, cr, t_start, ball: Ball, sequence: Sequence, *, modes=MODES, snr_db=20.0, step=0.05e-3):
-    """Score every acquisition mode on the same noisy RF. The maps are kept under ``maps`` for display."""
+def homogeneity_degree(rc, cr, t_start, sequence: Sequence, ball: Ball, grid, methods):
+    """How each method's map scales with the echo amplitude: the degree d in ``map(k * RF) = k**d * map(RF)``.
+
+    OPW and XDoppler are quadratic in amplitude, the signed-square-root methods are linear, so dB contrasts and
+    "within 6 dB" thresholds are only comparable once each map is brought to an amplitude scale (``map ** (1 / d)``).
+    Measured on noise-free RF, doubling it.
+    """
+    _, _, _, radius = _regions(ball, grid)
+    core = radius <= EVALUATION_RADIUS * ball.radius
+    single, double = (
+        power_maps(rc * np.float32(k), cr * np.float32(k), t_start, sequence, REFERENCE_MODE, grid, methods=methods)[0]
+        for k in (1.0, 2.0)
+    )
+    return {m: float(np.log2(np.abs(double[m][core]).mean() / np.abs(single[m][core]).mean())) for m in methods}
+
+
+def score_map(values, ball: Ball, grid, degree=2.0):
+    """Scale-free scores of one frame-reduced map against the true ball, on an amplitude scale (``values ** (1 / degree)``).
+
+    ``contrast_db`` compares the core with the background beyond 1.6 radii in amplitude dB; ``cv`` is the speckle
+    variation of the amplitude inside the core; ``dice`` overlaps the true ball with the voxels within 6 dB of the
+    core median; ``center_mm`` is the distance between the centroids of that segmentation and of the ball.
+    """
+    gx, gy, gz, radius = _regions(ball, grid)
+    amplitude = np.maximum(values.astype(np.float64), 0.0) ** (1.0 / degree)
+    core = radius <= EVALUATION_RADIUS * ball.radius
+    background = radius > 1.6 * ball.radius
+    segmented = amplitude >= 0.5 * np.median(amplitude[core])
+    truth = radius <= ball.radius
+    centroid = np.array([gx[segmented].mean(), gy[segmented].mean(), gz[segmented].mean()]) if segmented.any() else None
+    return dict(
+        contrast_db=float(20 * np.log10(amplitude[core].mean() / max(amplitude[background].mean(), 1e-30))),
+        cv=float(amplitude[core].std() / amplitude[core].mean()),
+        dice=float(2 * np.sum(segmented & truth) / (segmented.sum() + truth.sum())),
+        center_mm=float(np.linalg.norm(centroid - np.asarray(ball.center)) * 1e3) if centroid is not None else None,
+        degree=degree,
+        values=values,
+    )
+
+
+def relative_difference(a, b, ball: Ball, grid):
+    """Relative L2 difference of two maps inside the core, after scaling each to unit norm there."""
+    _, _, _, radius = _regions(ball, grid)
+    core = radius <= EVALUATION_RADIUS * ball.radius
+    a, b = np.maximum(a[core], 0.0), np.maximum(b[core], 0.0)
+    return float(np.linalg.norm(a / np.linalg.norm(a) - b / np.linalg.norm(b)))
+
+
+def run(recording: Recording, *, modes=MODES, methods=tuple(METHODS), snr_db=20.0, clutter_rank=None, step=0.05e-3):
+    """Score every method in every acquisition mode on the same RF, noise and clutter filter.
+
+    ``clutter_rank`` is the number of temporal singular components removed from the channel data before beamforming;
+    ``None`` removes two when the recording has tissue and none otherwise. Returns ``(grid, velocity, scores)``: OPW
+    velocity scores per mode, and per method and mode the map scores plus its difference from the reference mode.
+    """
+    ball, sequence, t_start = recording.ball, recording.sequence, recording.t_start
+    if clutter_rank is None:
+        clutter_rank = 2 if recording.tissue is not None else 0
     grid = volume_grid(ball, step)
-    rc, cr = add_noise(rc, cr, snr_db)
-    rows = {}
+    degrees = homogeneity_degree(recording.rc, recording.cr, t_start, sequence, ball, grid, methods)
+    rc, cr = total_rf(recording, snr_db)
+    velocity, scores, maps = {}, {m: {} for m in methods}, {}
     for mode in modes:
-        result = score(reconstruct(rc, cr, t_start, sequence, mode, grid), ball, sequence, grid)
-        rows[mode] = result
-    reference = rows.get("ideal-15") or next(iter(rows.values()))
-    for result in rows.values():
-        result["power_vs_ideal_15"] = result["power_inside"] / reference["power_inside"]
-    return grid, rows
+        maps[mode], iq = power_maps(rc, cr, t_start, sequence, mode, grid, methods=methods, clutter_rank=clutter_rank)
+        velocity[mode] = score_velocity(iq, ball, sequence, grid)
+        for method in methods:
+            scores[method][mode] = score_map(maps[mode][method], ball, grid, degrees[method])
+    reference = REFERENCE_MODE if REFERENCE_MODE in modes else modes[0]
+    for method in methods:
+        for mode in modes:
+            scores[method][mode]["difference"] = relative_difference(
+                maps[mode][method], maps[reference][method], ball, grid
+            )
+    return grid, velocity, scores
 
 
-def render(console, ball: Ball, sequence: Sequence, snr_db, rows):
+def render(console, recording: Recording, snr_db, clutter_rank, velocity, scores):
+    ball, sequence = recording.ball, recording.sequence
     nyquist = SOUND_SPEED * sequence.prf_hz / (4 * probe.CENTER_HZ)
-    table = Table(
-        title=f"Spinning ball: {ball.scatterers:,} scatterers, radius {ball.radius * 1e3:g} mm, "
-        f"edge speed {ball.omega * ball.radius * 1e3:g} mm/s (Nyquist {nyquist * 1e3:.1f} mm/s), "
-        f"{len(sequence.angles_deg)} angles, {sequence.frames} frames at {sequence.prf_hz:g} Hz, "
-        f"SNR {'none' if snr_db is None else f'{snr_db:g} dB'}"
+    title = (
+        f"{ball.scatterers:,} scatterers, radius {ball.radius * 1e3:g} mm, edge speed {ball.omega * ball.radius * 1e3:g} mm/s "
+        f"(Nyquist {nyquist * 1e3:.1f} mm/s), {len(sequence.angles_deg)} angles, {sequence.frames} frames at "
+        f"{sequence.prf_hz:g} Hz, SNR {'none' if snr_db is None else f'{snr_db:g} dB'}"
     )
-    for label in ("Mode", "Bias mm/s", "RMSE mm/s", "Correlation", "Slope", "Power", "Contrast"):
+    if recording.tissue is not None:
+        title += f", static tissue {tissue_to_blood_db(recording):.0f} dB above the ball"
+    if clutter_rank:
+        title += f", SVD clutter filter removing {clutter_rank} components"
+    table = Table(title=f"OPW axial velocity: {title}")
+    for label in ("Mode", "Bias mm/s", "RMSE mm/s", "Correlation", "Slope"):
         table.add_column(label, justify="left" if label == "Mode" else "right")
-    for mode, r in rows.items():
+    for mode, r in velocity.items():
         table.add_row(
-            mode,
-            f"{r['bias_mm_s']:+.2f}",
-            f"{r['rmse_mm_s']:.2f}",
-            f"{r['correlation']:.4f}",
-            f"{r['slope']:.3f}",
-            f"{r['power_vs_ideal_15']:.3f}x",
-            f"{r['contrast_db']:.1f} dB",
+            mode, f"{r['bias_mm_s']:+.2f}", f"{r['rmse_mm_s']:.2f}", f"{r['correlation']:.4f}", f"{r['slope']:.3f}"
         )
     console.print(table)
     console.print(
-        "[dim]Axial velocity (Kasai lag-1) against the rigid-rotation field, inside 0.7 of the ball radius. "
-        "Slope is the fitted estimated/true velocity; power is the mean |IQ|^2 relative to ideal-15; contrast is "
-        "inside against more than two radii away. RF simulated with Field II.[/dim]"
+        "[dim]Kasai lag-1 against the rigid-rotation field, inside 0.7 of the radius. Slope is estimated/true velocity.[/dim]\n"
+    )
+    table = Table(title="Frame-reduced map of each method against the true ball")
+    for label in ("Method", "Mode", "d", "Contrast", "Dice", "CV", "Centre mm", f"vs {REFERENCE_MODE}"):
+        table.add_column(label, justify="left" if label in ("Method", "Mode") else "right")
+    for method, by_mode in scores.items():
+        for index, (mode, r) in enumerate(by_mode.items()):
+            table.add_row(
+                METHODS[method] if index == 0 else "",
+                mode,
+                f"{r['degree']:.2f}" if index == 0 else "",
+                f"{r['contrast_db']:.1f} dB",
+                f"{r['dice']:.3f}",
+                f"{r['cv']:.2f}",
+                f"{r['center_mm']:.3f}" if r["center_mm"] is not None else "-",
+                "ref" if mode == REFERENCE_MODE else f"{r['difference']:.3f}",
+                end_section=index == len(by_mode) - 1,
+            )
+    console.print(table)
+    console.print(
+        "[dim]d: how the map scales with the echo amplitude (2 is power); every score uses the amplitude scale, map**(1/d). "
+        "Contrast: core against the background beyond 1.6 radii. CV: speckle variation in the core. Dice: overlap of the "
+        "true ball with the voxels within 6 dB of the core median. Centre: distance between the centroids of that "
+        "segmentation and of the ball. Last column: relative L2 difference from the same method in "
+        f"{REFERENCE_MODE}, inside the core with unit-norm maps. RF from Field II.[/dim]"
     )

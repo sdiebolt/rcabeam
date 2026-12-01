@@ -66,6 +66,29 @@ class Ball:
 
 
 @dataclass(frozen=True)
+class Tissue:
+    """Static scatterers filling a box around the ball, except inside the ball itself (the lumen).
+
+    ``amplitude`` is the standard deviation of the Gaussian scatterer amplitudes, against 1 for the ball; with the default
+    density the tissue echo is about 27 dB above the ball's.
+    """
+
+    half_extent: tuple[float, float, float] = (3e-3, 3e-3, 3e-3)  # Around the ball center, in x, y and z.
+    density_per_mm3: float = 5000.0
+    amplitude: float = 30.0
+    seed: int = 11
+    chunk: int = 40_000  # Scatterers per Field II job.
+
+    def draw(self, ball: Ball):
+        rng = np.random.default_rng(self.seed)
+        extent = np.asarray(self.half_extent)
+        count = round(self.density_per_mm3 * float(np.prod(2 * extent)) * 1e9)
+        points = np.asarray(ball.center) + (rng.random((count, 3)) * 2 - 1) * extent
+        points = points[np.linalg.norm(points - np.asarray(ball.center), axis=1) > ball.radius]
+        return points, self.amplitude * rng.normal(size=len(points))
+
+
+@dataclass(frozen=True)
 class Sequence:
     """Plane-wave sequence: every frame fires each angle on both apertures (RC then CR)."""
 
@@ -131,71 +154,30 @@ def field_ii_dir():
     return path
 
 
-def simulate(ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None):
-    """Run every transmission with Field II in parallel MATLAB processes; finished jobs are skipped on reruns."""
-    work_dir = Path(work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
+def _launch(work_dir, params_name, total, out_name, workers, matlab):
+    """Start MATLAB workers on the interleaved jobs of a parameter file; stop each once its marker file appears."""
     matlab = matlab or shutil.which("matlab") or os.environ.get("MATLAB_BIN")
     if not matlab:
         raise FileNotFoundError("MATLAB not found; put it on PATH or set MATLAB_BIN")
-    config, angle, _, times = sequence.jobs()
-    points, amplitudes = ball.draw()
-    savemat(
-        work_dir / "params.mat",
-        dict(
-            field_ii_dir=str(field_ii_dir()),
-            c=SOUND_SPEED,
-            f0=probe.CENTER_HZ,
-            fs=FIELD_II_RATE_HZ,
-            pitch=probe.PITCH_M,
-            n_elements=float(probe.ELEMENTS),  # MATLAB would keep a Python int as int64 and round the products below.
-            element_width=ELEMENT_WIDTH_M,
-            sub_length=SUB_ELEMENT_M,
-            impulse_width=sequence.impulse_width,
-            impulse_hz=sequence.impulse_hz,
-            excitation_cycles=sequence.excitation_cycles,
-            angles=sequence.angles,
-            tx_offsets=sequence.tx_offsets(),
-            config=config.astype(float),
-            angle_index=angle.astype(float),
-            times=times,
-            points=points,
-            amplitudes=amplitudes,
-            center=np.asarray(ball.center),
-            axis=np.asarray(ball.axis, float),
-            omega=ball.omega,
-        ),
-    )
-    out_dir = work_dir / "tx"
-    total = len(times)
+    out_dir = work_dir / out_name
     workers = min(workers, total)
     processes = []
     for worker in range(workers):
         jobs = np.arange(worker + 1, total + 1, workers)
-        command = f"simulate_chunk('{work_dir / 'params.mat'}', [{' '.join(map(str, jobs))}], '{out_dir}')"
-        log = open(work_dir / f"worker_{worker:02d}.log", "w")
-        processes.append(
-            (
-                subprocess.Popen(
-                    [
-                        matlab,
-                        "-nodisplay",
-                        "-nosplash",
-                        "-singleCompThread",
-                        "-batch",
-                        f"addpath('{Path(__file__).parents[1] / 'field_ii'}'); {command}",
-                    ],
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                ),
-                log,
-            )
+        # A job list as a MATLAB expression; `done` markers are named by each worker's first job.
+        command = f"addpath('{Path(__file__).parents[1] / 'field_ii'}'); simulate_chunk('{work_dir / params_name}', [{' '.join(map(str, jobs))}], '{out_dir}')"
+        log = open(work_dir / f"{out_name}_worker_{worker:02d}.log", "w")
+        process = subprocess.Popen(
+            [matlab, "-nodisplay", "-nosplash", "-singleCompThread", "-batch", command],
+            stdout=log,
+            stderr=subprocess.STDOUT,
         )
-    pending = list(enumerate(processes))
+        processes.append((jobs[0], process, log))
+    pending = list(processes)
     while pending:
         for item in list(pending):
-            worker, (process, log) = item
-            if (out_dir / f"done_{worker + 1:05d}").exists() or process.poll() is not None:
+            first, process, log = item
+            if (out_dir / f"done_{first:05d}").exists() or process.poll() is not None:
                 if process.poll() is None:
                     process.kill()  # Field II can hang while cleaning up after the work is finished.
                 process.wait()
@@ -208,29 +190,125 @@ def simulate(ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=Non
     return out_dir
 
 
+def _common_params(sequence):
+    return dict(
+        field_ii_dir=str(field_ii_dir()),
+        c=SOUND_SPEED,
+        f0=probe.CENTER_HZ,
+        fs=FIELD_II_RATE_HZ,
+        pitch=probe.PITCH_M,
+        n_elements=float(probe.ELEMENTS),  # MATLAB would keep a Python int as int64 and round the products below.
+        element_width=ELEMENT_WIDTH_M,
+        sub_length=SUB_ELEMENT_M,
+        impulse_width=sequence.impulse_width,
+        impulse_hz=sequence.impulse_hz,
+        excitation_cycles=sequence.excitation_cycles,
+        angles=sequence.angles,
+        tx_offsets=sequence.tx_offsets(),
+    )
+
+
+def simulate(ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None):
+    """Run every transmission of the moving ball with Field II in parallel MATLAB processes; finished jobs are skipped."""
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    config, angle, _, times = sequence.jobs()
+    points, amplitudes = ball.draw()
+    savemat(
+        work_dir / "params.mat",
+        dict(
+            _common_params(sequence),
+            config=config.astype(float),
+            angle_index=angle.astype(float),
+            times=times,
+            points=points,
+            amplitudes=amplitudes,
+            center=np.asarray(ball.center),
+            axis=np.asarray(ball.axis, float),
+            omega=ball.omega,
+        ),
+    )
+    return _launch(work_dir, "params.mat", len(times), "tx", workers, matlab)
+
+
+def _static_jobs(tissue: Tissue, ball: Ball, sequence: Sequence):
+    points, amplitudes = tissue.draw(ball)
+    chunks = [(a, min(a + tissue.chunk, len(points))) for a in range(0, len(points), tissue.chunk)]
+    config, angle, chunk = np.meshgrid(
+        [1, 2], np.arange(len(sequence.angles_deg)), np.arange(len(chunks)), indexing="ij"
+    )
+    config, angle, chunk = (v.ravel() for v in (config, angle, chunk))
+    first = np.array([chunks[c][0] + 1 for c in chunk], float)
+    last = np.array([chunks[c][1] for c in chunk], float)
+    return points, amplitudes, config, angle + 1, first, last
+
+
+def simulate_tissue(tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None):
+    """Run the static tissue once per aperture and angle (split into scatterer chunks); it is the same in every frame."""
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    points, amplitudes, config, angle, first, last = _static_jobs(tissue, ball, sequence)
+    savemat(
+        work_dir / "tissue_params.mat",
+        dict(
+            _common_params(sequence),
+            config=config.astype(float),
+            angle_index=angle.astype(float),
+            times=np.zeros(len(config)),
+            first=first,
+            last=last,
+            points=points,
+            amplitudes=amplitudes,
+            center=np.asarray(ball.center),
+            axis=np.asarray(ball.axis, float),
+            omega=0.0,
+        ),
+    )
+    return _launch(work_dir, "tissue_params.mat", len(config), "tissue_tx", workers, matlab)
+
+
+def _decimated(path, t_start, samples, offset_rate=FIELD_II_RATE_HZ):
+    """One Field II result placed on the common time axis and decimated to ``RF_RATE_HZ``: (samples, channels)."""
+    data = loadmat(path)
+    v, t1 = data["v"].astype(np.float64), float(data["t1"].squeeze())
+    ratio = round(offset_rate / RF_RATE_HZ)
+    offset = round((t1 - t_start) * offset_rate)
+    wide = np.zeros((samples * ratio, v.shape[1]))
+    lo, hi = max(offset, 0), min(offset + len(v), len(wide))
+    if hi > lo:
+        wide[lo:hi] = v[lo - offset : hi - offset]
+    return resample_poly(wide, 1, ratio, axis=0)
+
+
 def assemble(ball: Ball, sequence: Sequence, work_dir):
     """Collect the Field II output into RF arrays (samples, channels, angles, frames) at 4 x f0.
 
-    Returns ``(rc, cr, t_start)`` as float32 RF; Field II output is lowpassed and decimated to ``RF_RATE_HZ``.
-    Field II returns pressure-scale amplitudes (about 1e-26 for a unit scatterer), so the RF is scaled to a peak of
-    ``RF_PEAK``, the full scale of the int16 data of a Verasonics system.
+    Returns ``(rc, cr, t_start, scale)``: float32 RF, lowpassed and decimated to ``RF_RATE_HZ``, multiplied by ``scale``.
+    Field II returns pressure-scale amplitudes (about 1e-26 for a unit scatterer), so the scale brings the ball's RF
+    to a peak of ``RF_PEAK``, the full scale of the int16 data of a Verasonics system. Pass the same scale to
+    ``assemble_tissue``.
     """
     out_dir = Path(work_dir) / "tx"
     config, angle, frame, _ = sequence.jobs()
     t_start, samples = sequence.window(ball)
-    ratio = round(FIELD_II_RATE_HZ / RF_RATE_HZ)
     rf = [np.zeros((samples, probe.ELEMENTS, len(sequence.angles_deg), sequence.frames), np.float32) for _ in (0, 1)]
     for job in range(len(config)):
-        data = loadmat(out_dir / f"tx_{job + 1:05d}.mat")
-        v, t1 = data["v"].astype(np.float64), float(data["t1"].squeeze())
-        offset = round((t1 - t_start) * FIELD_II_RATE_HZ)
-        wide = np.zeros((samples * ratio, v.shape[1]))
-        lo, hi = max(offset, 0), min(offset + len(v), len(wide))
-        if hi > lo:
-            wide[lo:hi] = v[lo - offset : hi - offset]
-        rf[config[job] - 1][:, :, angle[job] - 1, frame[job]] = resample_poly(wide, 1, ratio, axis=0)
+        rf[config[job] - 1][:, :, angle[job] - 1, frame[job]] = _decimated(
+            out_dir / f"tx_{job + 1:05d}.mat", t_start, samples
+        )
     scale = RF_PEAK / max(np.abs(v).max() for v in rf)
-    return rf[0] * np.float32(scale), rf[1] * np.float32(scale), t_start
+    return rf[0] * np.float32(scale), rf[1] * np.float32(scale), t_start, float(scale)
+
+
+def assemble_tissue(tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, scale):
+    """RF of the static tissue, ``(rc, cr)`` shaped (samples, channels, angles), on the ball's time axis and scale."""
+    out_dir = Path(work_dir) / "tissue_tx"
+    _, _, config, angle, _, _ = _static_jobs(tissue, ball, sequence)
+    t_start, samples = sequence.window(ball)
+    rf = [np.zeros((samples, probe.ELEMENTS, len(sequence.angles_deg))) for _ in (0, 1)]
+    for job in range(len(config)):
+        rf[config[job] - 1][:, :, angle[job] - 1] += _decimated(out_dir / f"tx_{job + 1:05d}.mat", t_start, samples)
+    return tuple((v * scale).astype(np.float32) for v in rf)
 
 
 def iq_from_rf(rf, t_start, mode):
@@ -263,4 +341,15 @@ def kasai_axial_velocity(iq, prf_hz, f0=probe.CENTER_HZ, c=SOUND_SPEED):
     return -c * prf_hz * np.angle(lag1) / (4 * np.pi * f0)
 
 
-__all__ = ["Ball", "Sequence", "assemble", "field_ii_dir", "iq_from_rf", "kasai_axial_velocity", "simulate"]
+__all__ = [
+    "Ball",
+    "Sequence",
+    "Tissue",
+    "assemble",
+    "assemble_tissue",
+    "field_ii_dir",
+    "iq_from_rf",
+    "kasai_axial_velocity",
+    "simulate",
+    "simulate_tissue",
+]

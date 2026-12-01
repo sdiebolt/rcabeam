@@ -1,0 +1,112 @@
+"""Recording, noise, tissue phantom and scoring of the spinning-ball benchmark, without Field II or a GPU."""
+
+import importlib
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+@pytest.fixture
+def modules(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "examples"))
+    return importlib.import_module("_support.field_ii"), importlib.import_module("_support.spinning_ball")
+
+
+def _recording(field_ii, spinning_ball, tissue=True):
+    rng = np.random.default_rng(0)
+    ball, sequence = field_ii.Ball(scatterers=10), field_ii.Sequence(angles_deg=(0.0, 4.0), frames=3)
+    rc, cr = (rng.normal(size=(16, 4, 2, 3)).astype(np.float32) for _ in range(2))
+    extras = (
+        field_ii.Tissue(density_per_mm3=1.0),
+        10 * rng.normal(size=(16, 4, 2)).astype(np.float32),
+        rng.normal(size=(16, 4, 2)).astype(np.float32),
+    )
+    return spinning_ball.Recording(ball, sequence, rc, cr, 8e-6, *(extras if tissue else ()))
+
+
+@pytest.mark.parametrize("tissue", [False, True])
+def test_recording_round_trips(modules, tmp_path, tissue):
+    field_ii, spinning_ball = modules
+    recording = _recording(field_ii, spinning_ball, tissue)
+    spinning_ball.save(tmp_path / "rf.npz", recording)
+    loaded = spinning_ball.load(tmp_path / "rf.npz")
+    assert loaded.ball == recording.ball and loaded.sequence == recording.sequence and loaded.tissue == recording.tissue
+    np.testing.assert_array_equal(loaded.rc, recording.rc)
+    assert (loaded.tissue_rc is None) == (not tissue)
+    if tissue:
+        np.testing.assert_array_equal(loaded.tissue_cr, recording.tissue_cr)
+
+
+def test_noise_is_set_by_the_ball_not_the_tissue(modules):
+    field_ii, spinning_ball = modules
+    recording = _recording(field_ii, spinning_ball, tissue=True)
+    rc, cr = spinning_ball.total_rf(recording, snr_db=20.0)
+    assert rc.shape == recording.rc.shape and rc.dtype == np.float32
+    residual = np.concatenate(
+        [
+            (rc - recording.rc - recording.tissue_rc[..., None]).ravel(),
+            (cr - recording.cr - recording.tissue_cr[..., None]).ravel(),
+        ]
+    )
+    ball_power = np.mean(np.concatenate([recording.rc.ravel(), recording.cr.ravel()]) ** 2)
+    assert np.mean(residual**2) == pytest.approx(ball_power / 100, rel=0.1)
+    noiseless, _ = spinning_ball.total_rf(recording, snr_db=None)
+    np.testing.assert_allclose(noiseless, recording.rc + recording.tissue_rc[..., None])
+    assert spinning_ball.tissue_to_blood_db(recording) > 10
+
+
+def test_tissue_fills_the_box_outside_the_ball_at_the_requested_density(modules):
+    field_ii, _ = modules
+    ball = field_ii.Ball()
+    tissue = field_ii.Tissue(half_extent=(1e-3, 1e-3, 1e-3), density_per_mm3=200.0, amplitude=5.0)
+    points, amplitudes = tissue.draw(ball)
+    offset = points - np.asarray(ball.center)
+    assert np.abs(offset).max() <= 1e-3 + 1e-12 and np.linalg.norm(offset, axis=1).min() > ball.radius - 1e-12
+    assert len(points) == pytest.approx(
+        200 * 8 * (1 - np.pi / 6), rel=0.1
+    )  # The box is 2 mm wide; the ball fills pi/6 of it.
+    assert amplitudes.std() == pytest.approx(5.0, rel=0.15)
+
+
+def test_static_jobs_cover_every_scatterer_once_for_each_aperture_and_angle(modules):
+    field_ii, _ = modules
+    ball, sequence = field_ii.Ball(), field_ii.Sequence(angles_deg=(-4.0, 4.0))
+    tissue = field_ii.Tissue(half_extent=(1e-3, 1e-3, 1e-3), density_per_mm3=500.0, chunk=300)
+    points, _, config, angle, first, last = field_ii._static_jobs(tissue, ball, sequence)
+    for c in (1, 2):
+        for a in (1, 2):
+            selected = (config == c) & (angle == a)
+            covered = np.concatenate(
+                [np.arange(start, stop + 1) for start, stop in zip(first[selected], last[selected], strict=True)]
+            )
+            np.testing.assert_array_equal(np.sort(covered), np.arange(1, len(points) + 1))
+
+
+def _core_ball_map(spinning_ball, ball, grid, inside, outside):
+    _, _, _, radius = spinning_ball._regions(ball, grid)
+    return np.where(radius <= ball.radius, inside, outside)
+
+
+def test_a_perfect_map_scores_perfectly_and_the_degree_rescales_the_contrast(modules):
+    field_ii, spinning_ball = modules
+    ball = field_ii.Ball()
+    grid = spinning_ball.volume_grid(ball, step=0.1e-3)
+    values = _core_ball_map(spinning_ball, ball, grid, 1.0, 0.01)
+    power = spinning_ball.score_map(values, ball, grid, degree=2.0)
+    amplitude = spinning_ball.score_map(values, ball, grid, degree=1.0)
+    assert power["dice"] == pytest.approx(1.0) and power["cv"] == pytest.approx(0.0) and power["center_mm"] < 1e-3
+    assert power["contrast_db"] == pytest.approx(
+        20.0
+    )  # A core 100x the background is an amplitude ratio of 10 for d = 2.
+    assert amplitude["contrast_db"] == pytest.approx(40.0)
+
+
+def test_relative_difference_ignores_scale_and_sees_shape(modules):
+    field_ii, spinning_ball = modules
+    ball = field_ii.Ball()
+    grid = spinning_ball.volume_grid(ball, step=0.1e-3)
+    rng = np.random.default_rng(1)
+    a = rng.random(tuple(len(v) for v in grid)) + 0.5
+    assert spinning_ball.relative_difference(a, 3.0 * a, ball, grid) == pytest.approx(0.0, abs=1e-9)
+    assert spinning_ball.relative_difference(a, rng.random(a.shape) + 0.5, ball, grid) > 0.05

@@ -39,7 +39,12 @@ axis_unit = P.axis(:)' / norm(P.axis);
 for job = jobs(:)'
     file = fullfile(out_dir, sprintf('tx_%05d.mat', job));
     if exist(file, 'file'), continue; end
-    points = rotate(P.points, P.center, axis_unit, P.omega * P.times(job));
+    points = P.points; amplitudes = P.amplitudes(:);
+    if isfield(P, 'first')   % Jobs may cover a subset of the scatterers, so a large static phantom can be split.
+        subset = P.first(job):P.last(job);
+        points = points(subset, :); amplitudes = amplitudes(subset);
+    end
+    points = rotate(points, P.center, axis_unit, P.omega * P.times(job));
     delays = pos * sin(P.angles(P.angle_index(job))) / P.c + P.tx_offsets(P.angle_index(job));
     if P.config(job) == 1   % Rows transmit, columns receive.
         transmit = row_aperture; receive = column_aperture;
@@ -47,7 +52,7 @@ for job = jobs(:)'
         transmit = column_aperture; receive = row_aperture;
     end
     xdc_times_focus(transmit, 0, delays);
-    [v, t1] = calc_scat_multi(transmit, receive, points, P.amplitudes(:));
+    [v, t1] = calc_scat_multi(transmit, receive, points, amplitudes);
     v = single(v); %#ok<NASGU>
     save(file, 'v', 't1', '-v7');
 end
