@@ -57,6 +57,7 @@ uv run --no-sync examples/benchmark.py --compare before.json after.json   # per-
 uv run --no-sync examples/benchmark_clutter.py   # GPU clutter filters against the SVD reference
 uv run --no-sync examples/benchmark_interpolation.py   # interpolation error against the IQ sampling rate
 uv run --no-sync examples/visualize.py   # all methods in napari
+uv run --no-sync examples/spinning_ball.py benchmark   # Doppler velocity of a Field II spinning ball (see examples/field_ii)
 ```
 
 Use `--help` on any script for options. Benchmarks use a synthetic RC15gV scene and need a GPU with several GiB free; on a 12 GiB card, close other GPU programs first.

@@ -125,6 +125,7 @@ def test_example_scripts():
         "benchmark_interpolation.py",
         "benchmark.py",
         "visualize.py",
+        "spinning_ball.py",
         "storage_estimate.py",
     }
 
