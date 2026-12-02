@@ -11,7 +11,15 @@ from dataclasses import asdict, dataclass
 import numpy as np
 from rich.table import Table
 
-from rcabeam import RCAGeometry, beamform_ensemble, ensemble_pd_from_channels
+from rcabeam import (
+    RCAGeometry,
+    beamform_apertures,
+    beamform_ensemble,
+    ensemble_pd_from_channels,
+    kasai_velocity,
+    nyquist_velocity,
+    xdoppler_velocity,
+)
 from support import probe
 from validation.spinning_ball.field_ii import SOUND_SPEED, Ball, Sequence, Tissue, iq_from_rf, kasai_axial_velocity
 
@@ -116,19 +124,41 @@ def _geometry(rate, fnumber=1.0):
     return RCAGeometry(x_el=pos, y_el=pos, fs=rate, f_demod=probe.CENTER_HZ, fnumber=fnumber, c=SOUND_SPEED)
 
 
-def clutter_filter(iq_rc, iq_cr, rank_start):
-    """Remove the first ``rank_start`` temporal singular components of both apertures' channel IQ, jointly."""
+def clutter_filter(iq_rc, iq_cr, rank_start, *, joint=True):
+    """Remove the first ``rank_start`` temporal singular components of the channel IQ.
+
+    Both apertures share one basis when ``joint`` is true; otherwise each is filtered on its own, as in the XDoppler
+    velocity paper, which allows them to have different numbers of frames.
+    """
     import cupy as cp
 
     from rcabeam.gpu_clutter import svd_clutter_filter
 
-    filtered = svd_clutter_filter(
-        (cp.asarray(iq_rc), cp.asarray(iq_cr)), rank_start=rank_start, method="svd", precision="complex64"
+    groups = [(iq_rc, iq_cr)] if joint else [(iq_rc,), (iq_cr,)]
+    filtered = tuple(
+        v
+        for group in groups
+        for v in svd_clutter_filter(
+            tuple(cp.asarray(g) for g in group), rank_start=rank_start, method="svd", precision="complex64"
+        )
     )
     result = tuple(np.ascontiguousarray(cp.asnumpy(v)) for v in filtered)
     del filtered
     cp.get_default_memory_pool().free_all_blocks()  # The native beamformer allocates outside CuPy's pool.
     return result
+
+
+def acquire_staggered(rc, cr, t_start, mode, clutter_rank=0):
+    """IQ of the paper's sequence: RC from the even frames and CR from the odd ones, each filtered on its own.
+
+    The recording fires both apertures at every frame, so taking alternate frames gives RC at ``i T`` and CR half a
+    volume period later, with ``T`` twice the frame period.
+    """
+    iq_rc, rate = iq_from_rf(rc[..., 0::2], t_start, mode)
+    iq_cr, _ = iq_from_rf(cr[..., 1::2], t_start, mode)
+    if clutter_rank:
+        iq_rc, iq_cr = clutter_filter(iq_rc, iq_cr, clutter_rank, joint=False)
+    return np.ascontiguousarray(iq_rc), np.ascontiguousarray(iq_cr), rate
 
 
 def acquire(rc, cr, t_start, mode, clutter_rank=0):
@@ -273,6 +303,94 @@ def run(
                 maps[mode][method], maps[reference][method], ball, grid
             )
     return grid, velocity, scores
+
+
+def _estimator_scores(velocity, truth, inside, limit):
+    """Errors of a velocity map in the ball, split by whether the true velocity exceeds the Kasai Nyquist limit."""
+    error = (velocity - truth)[inside]
+    fast = np.abs(truth[inside]) > limit
+    rmse = lambda e: float(np.sqrt(np.mean(e**2)) * 1e3) if e.size else float("nan")  # noqa: E731
+    return dict(
+        bias_mm_s=float(error.mean() * 1e3),
+        rmse_mm_s=rmse(error),
+        rmse_slow_mm_s=rmse(error[~fast]),
+        rmse_fast_mm_s=rmse(error[fast]),
+        correlation=float(np.corrcoef(truth[inside], velocity[inside])[0, 1]),
+        slope=float(np.polyfit(truth[inside], velocity[inside], 1)[0]),
+        velocity=velocity,
+    )
+
+
+def velocity_estimators(
+    recording: Recording, *, mode="ideal-15", snr_db=20.0, clutter_rank=0, full_rate_rank=None, window=3, step=0.05e-3
+):
+    """Compare axial velocity estimators on the ball, with the apertures staggered as in the XDoppler velocity paper.
+
+    The staggered sequence has a volume period of two frame periods. Returns ``{name: scores}`` for the Kasai estimator
+    on the OPW sum of the staggered apertures, the XDoppler estimator without and with spatial averaging, and, as a
+    reference, Kasai on OPW at the full frame rate. ``clutter_rank`` is the rank removed from each staggered
+    aperture, ``full_rate_rank`` that removed from the full-rate ensemble (default: twice as many, for twice the frames).
+    """
+    ball, sequence, t_start = recording.ball, recording.sequence, recording.t_start
+    if recording.tissue is None:
+        clutter_rank = full_rate_rank = 0
+    full_rate_rank = 2 * clutter_rank if full_rate_rank is None else full_rate_rank
+    grid = volume_grid(ball, step)
+    gx, gy, _, radius = _regions(ball, grid)
+    inside = radius <= EVALUATION_RADIUS * ball.radius
+    truth = ball.axial_velocity(gx, gy)
+    rc, cr = total_rf(recording, snr_db)
+    f0, period = probe.CENTER_HZ, 2.0 / sequence.prf_hz
+    limit = nyquist_velocity(period, f0)
+    start, angles = sequence.arrival_start(t_start), sequence.angles
+    iq_rc, iq_cr, rate = acquire_staggered(rc, cr, t_start, mode, clutter_rank)
+    rc_vol, cr_vol = beamform_apertures(iq_rc, iq_cr, angles, start, grid, _geometry(rate))
+    estimates = {
+        "Kasai on OPW": kasai_velocity(rc_vol + cr_vol, period, f0),
+        "XDoppler": xdoppler_velocity(rc_vol, cr_vol, period, f0, window=1),
+        f"XDoppler, {window}x{window}x{window} average": xdoppler_velocity(rc_vol, cr_vol, period, f0, window=window),
+    }
+    full_rc, full_cr, rate = acquire(rc, cr, t_start, mode, full_rate_rank)
+    full = beamform_ensemble(full_rc, full_cr, angles, start, grid, _geometry(rate))
+    estimates["Kasai on OPW, every frame"] = kasai_velocity(full, 1.0 / sequence.prf_hz, f0)
+    scores = {name: _estimator_scores(v, truth, inside, limit) for name, v in estimates.items()}
+    for name, estimator in zip(scores, ("kasai", "xdoppler", "xdoppler", "kasai"), strict=True):
+        scores[name]["nyquist_mm_s"] = (
+            nyquist_velocity(1.0 / sequence.prf_hz if name.endswith("every frame") else period, f0, estimator=estimator)
+            * 1e3
+        )
+    return scores, limit
+
+
+def render_estimators(console, recording: Recording, snr_db, clutter_rank, scores_and_limit):
+    scores, limit = scores_and_limit
+    ball = recording.ball
+    title = (
+        f"Axial velocity estimators, edge speed {ball.omega * ball.radius * 1e3:g} mm/s, volume period "
+        f"{2e3 / recording.sequence.prf_hz:g} ms, SNR {'none' if snr_db is None else f'{snr_db:g} dB'}"
+    )
+    if recording.tissue is not None:
+        title += f", tissue ({_motion(recording.tissue)}), clutter rank {clutter_rank} per aperture"
+    table = Table(title=title)
+    for label in ("Estimator", "Nyquist", "Bias", "RMSE", f"RMSE below {limit * 1e3:.1f}", "above", "Corr.", "Slope"):
+        table.add_column(label, justify="left" if label == "Estimator" else "right")
+    for name, r in scores.items():
+        table.add_row(
+            name,
+            f"{r['nyquist_mm_s']:.1f}",
+            f"{r['bias_mm_s']:+.2f}",
+            f"{r['rmse_mm_s']:.2f}",
+            f"{r['rmse_slow_mm_s']:.2f}",
+            f"{r['rmse_fast_mm_s']:.2f}",
+            f"{r['correlation']:.3f}",
+            f"{r['slope']:.2f}",
+        )
+    console.print(table)
+    console.print(
+        "[dim]mm/s inside 0.7 of the ball radius. The first three rows use RC from even frames and CR from odd ones "
+        "(volume period of two frames); the last uses every frame. 'Below' and 'above' split the voxels by the "
+        "Kasai Nyquist limit of the staggered sequence.[/dim]"
+    )
 
 
 def sweep(recording: Recording, ranks, *, methods=tuple(METHODS), snr_db=20.0, step=0.05e-3):
