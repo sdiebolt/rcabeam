@@ -126,7 +126,10 @@ def clutter_filter(iq_rc, iq_cr, rank_start):
     filtered = svd_clutter_filter(
         (cp.asarray(iq_rc), cp.asarray(iq_cr)), rank_start=rank_start, method="svd", precision="complex64"
     )
-    return tuple(np.ascontiguousarray(cp.asnumpy(v)) for v in filtered)
+    result = tuple(np.ascontiguousarray(cp.asnumpy(v)) for v in filtered)
+    del filtered
+    cp.get_default_memory_pool().free_all_blocks()  # The native beamformer allocates outside CuPy's pool.
+    return result
 
 
 def acquire(rc, cr, t_start, mode, clutter_rank=0):
