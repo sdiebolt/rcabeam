@@ -70,21 +70,27 @@ def test_tissue_fills_the_box_outside_the_ball_at_the_requested_density(modules)
 
 
 @pytest.mark.parametrize("moving", [False, True])
-def test_tissue_jobs_cover_every_scatterer_once_per_aperture_angle_and_frame(modules, moving):
+def test_tissue_jobs_cover_every_scatterer_once_per_aperture_angle_and_state(modules, moving):
     field_ii, _ = modules
-    ball, sequence = field_ii.Ball(), field_ii.Sequence(angles_deg=(-4.0, 4.0), frames=3, prf_hz=500.0)
+    ball, sequence = field_ii.Ball(), field_ii.Sequence(angles_deg=(-4.0, 4.0), frames=3)
     tissue = field_ii.Tissue(
-        half_extent=(1e-3, 1e-3, 1e-3), density_per_mm3=500.0, chunk=300, motion_amplitude=20e-6 if moving else 0.0
+        half_extent=(1e-3, 1e-3, 1e-3),
+        density_per_mm3=500.0,
+        chunk=300,
+        motion_amplitude=20e-6 if moving else 0.0,
+        states=5,
     )
     jobs = field_ii._tissue_jobs(tissue, ball, sequence)
-    frames = 3 if moving else 1
-    assert set(jobs["frame"]) == set(range(frames))
-    assert np.allclose(jobs["times"], jobs["frame"] / 500.0 if moving else 0.0)
+    states = 5 if moving else 1
+    assert set(jobs["state"]) == set(range(states))
+    np.testing.assert_allclose(sorted(set(jobs["shifts"])), tissue.state_shifts())
+    if moving:
+        assert 0.0 in tissue.state_shifts() and tissue.state_shifts()[-1] == pytest.approx(20e-6)
     count = len(jobs["points"])
     for config in (1, 2):
         for angle in (1, 2):
-            for frame in range(frames):
-                selected = (jobs["config"] == config) & (jobs["angle"] == angle) & (jobs["frame"] == frame)
+            for state in range(states):
+                selected = (jobs["config"] == config) & (jobs["angle"] == angle) & (jobs["state"] == state)
                 covered = np.concatenate(
                     [
                         np.arange(start, stop + 1)
@@ -92,6 +98,26 @@ def test_tissue_jobs_cover_every_scatterer_once_per_aperture_angle_and_frame(mod
                     ]
                 )
                 np.testing.assert_array_equal(np.sort(covered), np.arange(1, count + 1))
+
+
+def test_displacement_interpolation_reproduces_cubics_and_stays_inside_the_grid(modules):
+    field_ii, _ = modules
+    positions = np.linspace(-20e-6, 20e-6, 11)
+    values = (positions * 1e5) ** 3 - 2 * (positions * 1e5) + 1  # A cubic; four-point Lagrange is exact for it.
+    for target in (-20e-6, -13.7e-6, 0.0, 6.1e-6, 20e-6, 25e-6):
+        indices, weights = field_ii.interpolation_weights(positions, target)
+        clipped = np.clip(target, -20e-6, 20e-6)
+        assert weights.sum() == pytest.approx(1.0)
+        assert weights @ values[indices] == pytest.approx((clipped * 1e5) ** 3 - 2 * clipped * 1e5 + 1, abs=1e-9)
+    assert field_ii.interpolation_weights([0.0], 3.0)[1].tolist() == [1.0]
+
+
+def test_pulsation_is_a_sinusoid_that_starts_at_zero(modules):
+    field_ii, _ = modules
+    tissue = field_ii.Tissue(motion_amplitude=20e-6, motion_hz=5.0)
+    assert tissue.displacement(0.0) == 0.0
+    assert tissue.displacement(0.05) == pytest.approx(20e-6)  # A quarter period at 5 Hz.
+    assert np.abs(tissue.displacement(np.linspace(0, 0.4, 200))).max() <= 20e-6 + 1e-12
 
 
 def test_moving_tissue_adds_its_own_frames_to_the_ball(modules):

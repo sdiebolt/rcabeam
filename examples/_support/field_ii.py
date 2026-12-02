@@ -80,10 +80,19 @@ class Tissue:
     chunk: int = 40_000  # Scatterers per Field II job.
     motion_amplitude: float = 0.0  # Rigid axial pulsation in m: z shifts by amplitude * sin(2 pi motion_hz t).
     motion_hz: float = 5.0
+    states: int = 11  # Displacements simulated across +/- the amplitude; every frame is interpolated between them.
 
     @property
     def moving(self):
         return self.motion_amplitude != 0.0
+
+    def displacement(self, t):
+        """Axial shift in meters at time ``t``."""
+        return self.motion_amplitude * np.sin(2 * np.pi * self.motion_hz * np.asarray(t))
+
+    def state_shifts(self):
+        """The simulated displacements; a single zero shift for static tissue."""
+        return np.linspace(-self.motion_amplitude, self.motion_amplitude, self.states) if self.moving else np.zeros(1)
 
     def draw(self, ball: Ball):
         rng = np.random.default_rng(self.seed)
@@ -98,8 +107,8 @@ class Tissue:
 class Sequence:
     """Plane-wave sequence: every frame fires each angle on both apertures (RC then CR)."""
 
-    angles_deg: tuple[float, ...] = (-8.0, -4.0, 0.0, 4.0, 8.0)
-    frames: int = 24
+    angles_deg: tuple[float, ...] = tuple(float(a) for a in np.linspace(-8.0, 8.0, 16))
+    frames: int = 200
     prf_hz: float = 500.0  # Frame (volume) rate; sets the Doppler Nyquist velocity.
     tx_prf_hz: float | None = None  # Transmission rate inside a frame; None fires all of a frame at once.
     # Impulse response: a Gaussian of width ``impulse_width`` / f0 modulated at ``impulse_hz``. These values give
@@ -176,8 +185,11 @@ def _launch(work_dir, params_name, total, out_name, workers, matlab):
         # A job list as a MATLAB expression; `done` markers are named by each worker's first job.
         command = f"addpath('{Path(__file__).parents[1] / 'field_ii'}'); simulate_chunk('{work_dir / params_name}', [{' '.join(map(str, jobs))}], '{out_dir}')"
         log = open(work_dir / f"{out_name}_worker_{worker:02d}.log", "w")
+        low_priority = (
+            [nice, "-n", "10"] if (nice := shutil.which("nice")) else []
+        )  # Keep the machine usable meanwhile.
         process = subprocess.Popen(
-            [matlab, "-nodisplay", "-nosplash", "-singleCompThread", "-batch", command],
+            [*low_priority, matlab, "-nodisplay", "-nosplash", "-singleCompThread", "-batch", command],
             stdout=log,
             stderr=subprocess.STDOUT,
         )
@@ -241,55 +253,70 @@ def simulate(ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=Non
 
 
 def _tissue_jobs(tissue: Tissue, ball: Ball, sequence: Sequence):
-    """Scatterers and the transmissions of the tissue: once per aperture and angle if static, else once per frame too."""
+    """Scatterers and the transmissions of the tissue: one per aperture, angle, displacement state and chunk."""
     points, amplitudes = tissue.draw(ball)
     chunks = [(a, min(a + tissue.chunk, len(points))) for a in range(0, len(points), tissue.chunk)]
-    frames = sequence.frames if tissue.moving else 1
-    frame, config, angle, chunk = (
+    shifts = tissue.state_shifts()
+    state, config, angle, chunk = (
         v.ravel()
         for v in np.meshgrid(
-            np.arange(frames), [1, 2], np.arange(len(sequence.angles_deg)), np.arange(len(chunks)), indexing="ij"
+            np.arange(len(shifts)), [1, 2], np.arange(len(sequence.angles_deg)), np.arange(len(chunks)), indexing="ij"
         )
     )
     first = np.array([chunks[c][0] + 1 for c in chunk], float)
     last = np.array([chunks[c][1] for c in chunk], float)
-    times = sequence.time(frame, angle, config) if tissue.moving else np.zeros(len(config))
     return dict(
         points=points,
         amplitudes=amplitudes,
         config=config,
         angle=angle + 1,
-        frame=frame,
+        state=state,
         first=first,
         last=last,
-        times=times,
+        shifts=shifts[state],
     )
 
 
 def simulate_tissue(
     tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None, name="tissue"
 ):
-    """Run the tissue with Field II, in scatterer chunks. Static tissue is the same in every frame, so it runs once."""
+    """Run the tissue with Field II in scatterer chunks, once per displacement state (one if it is static)."""
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     jobs = _tissue_jobs(tissue, ball, sequence)
-    params = dict(
-        _common_params(sequence),
-        config=jobs["config"].astype(float),
-        angle_index=jobs["angle"].astype(float),
-        times=jobs["times"],
-        first=jobs["first"],
-        last=jobs["last"],
-        points=jobs["points"],
-        amplitudes=jobs["amplitudes"],
-        center=np.asarray(ball.center),
-        axis=np.asarray(ball.axis, float),
-        omega=0.0,
+    savemat(
+        work_dir / f"{name}_params.mat",
+        dict(
+            _common_params(sequence),
+            config=jobs["config"].astype(float),
+            angle_index=jobs["angle"].astype(float),
+            times=np.zeros(len(jobs["config"])),
+            first=jobs["first"],
+            last=jobs["last"],
+            shifts=jobs["shifts"],
+            points=jobs["points"],
+            amplitudes=jobs["amplitudes"],
+            center=np.asarray(ball.center),
+            axis=np.asarray(ball.axis, float),
+            omega=0.0,
+        ),
     )
-    if tissue.moving:
-        params |= dict(shift_amplitude=tissue.motion_amplitude, shift_hz=tissue.motion_hz)
-    savemat(work_dir / f"{name}_params.mat", params)
     return _launch(work_dir, f"{name}_params.mat", len(jobs["config"]), f"{name}_tx", workers, matlab)
+
+
+def interpolation_weights(positions, value, order=4):
+    """Indices and Lagrange weights of the ``order`` grid ``positions`` nearest to ``value`` (clamped to the grid)."""
+    positions = np.asarray(positions, float)
+    if len(positions) == 1:
+        return np.zeros(1, int), np.ones(1)
+    order = min(order, len(positions))
+    nearest = int(np.clip(np.searchsorted(positions, value) - order // 2, 0, len(positions) - order))
+    indices = np.arange(nearest, nearest + order)
+    value = float(np.clip(value, positions[0], positions[-1]))
+    weights = np.array(
+        [np.prod([(value - positions[k]) / (positions[j] - positions[k]) for k in indices if k != j]) for j in indices]
+    )
+    return indices, weights
 
 
 def _decimated(path, t_start, samples, offset_rate=FIELD_II_RATE_HZ):
@@ -326,16 +353,34 @@ def assemble(ball: Ball, sequence: Sequence, work_dir):
 
 
 def assemble_tissue(tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, scale, name="tissue"):
-    """RF of the tissue on the ball's time axis and scale: ``(rc, cr)`` shaped (samples, channels, angles[, frames])."""
+    """RF of the tissue on the ball's time axis and scale: ``(rc, cr)`` shaped (samples, channels, angles[, frames]).
+
+    Moving tissue is simulated at ``tissue.states`` displacements; each transmission is interpolated (cubic Lagrange)
+    to the shift the tissue has at that moment.
+    """
     out_dir = Path(work_dir) / f"{name}_tx"
     jobs = _tissue_jobs(tissue, ball, sequence)
     t_start, samples = sequence.window(ball)
-    shape = (samples, probe.ELEMENTS, len(sequence.angles_deg)) + ((sequence.frames,) if tissue.moving else ())
-    rf = [np.zeros(shape) for _ in (0, 1)]
+    shifts = tissue.state_shifts()
+    angles = len(sequence.angles_deg)
+    states = [np.zeros((len(shifts), samples, probe.ELEMENTS, angles)) for _ in (0, 1)]
     for job in range(len(jobs["config"])):
-        index = (slice(None), slice(None), jobs["angle"][job] - 1) + ((jobs["frame"][job],) if tissue.moving else ())
-        rf[jobs["config"][job] - 1][index] += _decimated(out_dir / f"tx_{job + 1:05d}.mat", t_start, samples)
-    return tuple((v * scale).astype(np.float32) for v in rf)
+        states[jobs["config"][job] - 1][jobs["state"][job], :, :, jobs["angle"][job] - 1] += _decimated(
+            out_dir / f"tx_{job + 1:05d}.mat", t_start, samples
+        )
+    if not tissue.moving:
+        return tuple((v[0] * scale).astype(np.float32) for v in states)
+    rf = [np.zeros((samples, probe.ELEMENTS, angles, sequence.frames), np.float32) for _ in (0, 1)]
+    for config in (1, 2):
+        for angle in range(angles):
+            for frame in range(sequence.frames):
+                indices, weights = interpolation_weights(
+                    shifts, tissue.displacement(sequence.time(frame, angle, config))
+                )
+                rf[config - 1][:, :, angle, frame] = (
+                    np.tensordot(weights, states[config - 1][indices, :, :, angle], 1) * scale
+                )
+    return tuple(rf)
 
 
 def iq_from_rf(rf, t_start, mode):

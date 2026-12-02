@@ -45,8 +45,8 @@ for job = jobs(:)'
         points = points(subset, :); amplitudes = amplitudes(subset);
     end
     points = rotate(points, P.center, axis_unit, P.omega * P.times(job));
-    if isfield(P, 'shift_amplitude')   % Rigid axial pulsation, as of tissue.
-        points(:, 3) = points(:, 3) + P.shift_amplitude * sin(2 * pi * P.shift_hz * P.times(job));
+    if isfield(P, 'shifts')   % A rigid shift along z, for the displacement states of pulsating tissue.
+        points(:, 3) = points(:, 3) + P.shifts(job);
     end
     delays = pos * sin(P.angles(P.angle_index(job))) / P.c + P.tx_offsets(P.angle_index(job));
     if P.config(job) == 1   % Rows transmit, columns receive.

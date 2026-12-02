@@ -17,7 +17,8 @@ def main(argv=None):
     sim.add_argument("--scatterers", type=int, default=40_000)
     sim.add_argument("--radius-mm", type=float, default=1.0)
     sim.add_argument("--omega", type=float, default=10.0, help="Angular velocity in rad/s")
-    sim.add_argument("--frames", type=int, default=24)
+    sim.add_argument("--frames", type=int, default=200)
+    sim.add_argument("--angles", type=int, default=16, help="Plane-wave angles between -8 and 8 degrees")
     sim.add_argument("--prf", type=float, default=500.0, help="Frame rate in Hz")
     tissue = sub.add_parser(
         "add-tissue", help="Simulate tissue (static or pulsating) around the cached ball and add it to the recording"
@@ -35,6 +36,9 @@ def main(argv=None):
         "--motion-um", type=float, default=0.0, help="Rigid axial pulsation amplitude; 0 keeps it static"
     )
     tissue.add_argument("--motion-hz", type=float, default=5.0)
+    tissue.add_argument(
+        "--states", type=int, default=11, help="Displacements simulated; frames are interpolated between them"
+    )
     tissue.add_argument("--name", default="tissue", help="Prefix of the tissue files in the work directory")
     tissue.add_argument("--output", type=Path, help="Recording to write (default: update rf.npz)")
     bench = sub.add_parser("benchmark", help="Beamform the cached RF in every acquisition mode and score every method")
@@ -56,12 +60,14 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.command == "simulate":
-        if min(args.workers, args.scatterers, args.frames) < 1 or args.radius_mm <= 0 or args.prf <= 0:
-            parser.error("Workers, scatterers, frames, radius and PRF must be positive")
+        if min(args.workers, args.scatterers, args.frames, args.angles) < 1 or args.radius_mm <= 0 or args.prf <= 0:
+            parser.error("Workers, scatterers, frames, angles, radius and PRF must be positive")
+        import numpy as np
         from _support import field_ii, spinning_ball
 
         ball = field_ii.Ball(radius=args.radius_mm * 1e-3, scatterers=args.scatterers, omega=args.omega)
-        sequence = field_ii.Sequence(frames=args.frames, prf_hz=args.prf)
+        angles = tuple(float(a) for a in np.linspace(-8.0, 8.0, args.angles))
+        sequence = field_ii.Sequence(angles_deg=angles, frames=args.frames, prf_hz=args.prf)
         field_ii.simulate(ball, sequence, args.work_dir, workers=args.workers)
         rc, cr, t_start, _ = field_ii.assemble(ball, sequence, args.work_dir)
         spinning_ball.save(args.work_dir / "rf.npz", spinning_ball.Recording(ball, sequence, rc, cr, t_start))
@@ -82,6 +88,7 @@ def main(argv=None):
             amplitude=args.amplitude,
             motion_amplitude=args.motion_um * 1e-6,
             motion_hz=args.motion_hz,
+            states=args.states,
             chunk=60_000 if args.motion_um else 40_000,
         )
         args_rest = (recording.ball, recording.sequence, args.work_dir)
