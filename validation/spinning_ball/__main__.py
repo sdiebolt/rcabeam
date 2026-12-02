@@ -59,6 +59,10 @@ def main(argv=None):
         "--mode", default="ideal-15", choices=["ideal-15", "bs100bw", "bs100bw-aa", "bs100bw-aa-retimed"]
     )
     velocity.add_argument("--no-tissue", action="store_true", help="Ignore the tissue in the recording")
+    velocity.add_argument(
+        "--dmas", action="store_true", help="Also score the DMAS-style sub-volumes (slow; use --step-mm 0.1)"
+    )
+    velocity.add_argument("--step-mm", type=float, default=0.05, help="Voxel size of the imaging grid")
     score = sub.add_parser("score", help="Beamform the cached RF in every acquisition mode and score every method")
     score.add_argument(
         "--work-dir", type=Path, nargs="+", default=[DEFAULT_DIR], help="Several recordings (seeds) give mean and std"
@@ -141,14 +145,20 @@ def main(argv=None):
     from validation.spinning_ball import analysis as spinning_ball
 
     if args.command == "velocity":
-        if args.window < 1 or args.clutter_rank < 0:
-            parser.error("The window must be at least 1 and the clutter rank non-negative")
+        if args.window < 1 or args.clutter_rank < 0 or args.step_mm <= 0:
+            parser.error("The window and voxel size must be positive and the clutter rank non-negative")
         recording = spinning_ball.load(args.work_dir / args.rf)
         if args.no_tissue:
             recording = dataclasses.replace(recording, tissue=None, tissue_rc=None, tissue_cr=None)
         snr_db = args.snr_db if args.snr_db > 0 else None
         result = spinning_ball.velocity_estimators(
-            recording, mode=args.mode, snr_db=snr_db, clutter_rank=args.clutter_rank, window=args.window
+            recording,
+            mode=args.mode,
+            snr_db=snr_db,
+            clutter_rank=args.clutter_rank,
+            window=args.window,
+            step=args.step_mm * 1e-3,
+            dmas=args.dmas,
         )
         spinning_ball.render_estimators(Console(), recording, snr_db, args.clutter_rank, result)
         return result
