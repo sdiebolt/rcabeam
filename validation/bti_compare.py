@@ -470,7 +470,7 @@ def summarize(rows: list[dict], setup: Setup) -> dict[str, dict]:
 
 
 def run(
-    setup: Setup = Setup(),
+    setup: Setup | None = None,
     *,
     sweep: Iterable[float] = DEFAULT_SWEEP,
     extras: bool = True,
@@ -479,6 +479,7 @@ def run(
     progress: Callable[[str], None] | None = None,
 ) -> dict:
     """Evaluate every scenario and summarize."""
+    setup = Setup() if setup is None else setup
     rows = []
     phantoms = scenarios(sweep, extras=extras)
     for number, scenario in enumerate(phantoms):
