@@ -3,6 +3,9 @@
 from typing import Literal
 
 import numpy as np
+from numpy.typing import NDArray
+
+from rcabeam.sim import RCAGeometry
 
 Solver = Literal["svd", "gram"]
 
@@ -107,3 +110,72 @@ def svd_clutter_filter(
     if not np.isfinite(filtered).all():
         raise np.linalg.LinAlgError("Nonfinite filtered IQ; rescale the input")
     return filtered
+
+
+def fast_time_window(
+    grid: tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]],
+    geom: RCAGeometry,
+    angles: NDArray[np.floating],
+    t_start: float | NDArray[np.floating],
+    n_samples: int,
+    config: Literal["RC", "CR"],
+    *,
+    pulse_margin: float | None = None,
+) -> slice:
+    """Return the fast-time samples of channel data that can contribute to a volume.
+
+    Strong echoes outside the imaged depths, such as a moving layer above the region of
+    interest, otherwise take singular components when the temporal basis is estimated
+    from channel data and shift the cut-off. Estimate the basis on this window and apply
+    the filter to all samples: ``temporal_basis(rc[window])``, then ``apply_temporal_filter``
+    in :mod:`rcabeam.gpu_clutter`. For a basis shared by both apertures, window each one
+    with its own ``config`` and pass the windows as a tuple.
+
+    Parameters
+    ----------
+    grid
+        Coordinate vectors ``(x, z, y)`` in meters.
+    geom
+        RCA geometry. Its F-number limits the receive distances.
+    angles
+        Steering angles in radians.
+    t_start
+        Scalar or per-angle first sample time in seconds.
+    n_samples
+        Fast-time samples per channel.
+    config
+        ``"RC"`` or ``"CR"``.
+    pulse_margin
+        Extra time on both sides in seconds, three demodulation periods by default.
+
+    Returns
+    -------
+    slice
+        Sample range bounding the plane-wave time of flight over the volume.
+
+    Raises
+    ------
+    ValueError
+        ``config`` is not ``"RC"`` or ``"CR"``.
+    """
+    if config not in ("RC", "CR"):
+        raise ValueError("config must be 'RC' or 'CR'")
+    x, z, y = (np.asarray(axis, dtype=float) for axis in grid)
+    angles = np.atleast_1d(np.asarray(angles, dtype=float))
+    t0 = float(np.min(np.broadcast_to(np.asarray(t_start, dtype=float), angles.shape)))
+    # RC transmits steered in y and receives on columns at x; CR is the reverse.
+    steered, received, elements = (y, x, geom.x_el) if config == "RC" else (x, y, geom.y_el)
+    zmin, zmax = float(z.min()), float(z.max())
+    transmit = (
+        np.cos(angles)[:, None, None] * np.array([zmin, zmax])[None, None, :]
+        + np.sin(angles)[:, None, None] * steered[None, :, None]
+    ) / geom.c
+    receive_offsets = np.abs(received[:, None] - np.asarray(elements, dtype=float)[None, :])
+    if geom.fnumber is not None:
+        receive_offsets = receive_offsets[receive_offsets <= zmax / (2 * geom.fnumber)]
+    farthest = float(np.max(receive_offsets)) if receive_offsets.size else 0.0
+    last_receive = np.sqrt(zmax**2 + farthest**2) / geom.c
+    margin = 3 / geom.f_demod if pulse_margin is None else pulse_margin
+    start = max(int(np.floor((float(transmit[..., 0].min()) + zmin / geom.c - margin - t0) * geom.fs)), 0)
+    stop = min(int(np.ceil((float(transmit[..., 1].max()) + last_receive + margin - t0) * geom.fs)) + 1, n_samples)
+    return slice(start, stop)

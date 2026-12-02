@@ -3,7 +3,8 @@
 import numpy as np
 import pytest
 
-from rcabeam import power_doppler, svd_clutter_filter, temporal_basis
+from rcabeam import RCAGeometry, power_doppler, simulate_point, svd_clutter_filter, temporal_basis
+from rcabeam.clutter import fast_time_window
 
 
 def matrix_with_spectrum(values, rows=13):
@@ -143,3 +144,49 @@ def test_negative_eigenvalue_policy(monkeypatch):
     monkeypatch.setattr(np.linalg, "eigh", broken)
     with pytest.raises(np.linalg.LinAlgError, match="negative"):
         temporal_basis(np.ones((3, 4), complex), method="gram")
+
+
+F0 = 6e6
+ELEMENTS = (np.arange(16) - 7.5) * 0.2e-3
+GEOM = RCAGeometry(x_el=ELEMENTS, y_el=ELEMENTS, fs=4 * F0, f_demod=F0, fnumber=1.0)
+ANGLES = np.deg2rad(np.linspace(-6, 6, 3))
+GRID = (np.linspace(-0.6e-3, 0.6e-3, 4), np.linspace(5.8e-3, 6.2e-3, 5), np.linspace(-0.6e-3, 0.6e-3, 3))
+
+
+@pytest.mark.parametrize("config", ["RC", "CR"])
+def test_fast_time_window_keeps_the_echoes_of_the_volume(config):
+    """A point inside the volume lies in the window, which is much shorter than the record."""
+    echoes = simulate_point(GEOM, ANGLES, (0.2e-3, 6.0e-3, -0.2e-3), 400, 4e-6, config)
+    energy = np.sum(np.abs(echoes) ** 2, axis=(1, 2))
+    window = fast_time_window(GRID, GEOM, ANGLES, 4e-6, 400, config)
+    assert energy[window].sum() > 0.999 * energy.sum()
+    assert window.stop - window.start < 200
+
+
+def test_fast_time_window_rejects_an_unknown_configuration():
+    with pytest.raises(ValueError, match="config"):
+        fast_time_window(GRID, GEOM, ANGLES, 4e-6, 400, "XX")
+
+
+def test_window_keeps_echoes_outside_the_volume_from_setting_the_cutoff():
+    """A strong layer above the volume takes the first component unless the basis is windowed."""
+    rng = np.random.default_rng(5)
+    frames = 40
+    window = fast_time_window(GRID, GEOM, ANGLES, 4e-6, 400, "RC")
+    slow = np.cos(2 * np.pi * np.arange(frames) / frames)
+    other = np.sin(2 * np.pi * 3 * np.arange(frames) / frames)
+    iq = 0.01 * (rng.standard_normal((400, 16, 3, frames)) + 1j * rng.standard_normal((400, 16, 3, frames)))
+    layer = np.zeros(400, bool)
+    layer[: window.start] = True
+    iq[layer] += 50 * slow
+    iq[window] += 5 * other
+    iq = iq.astype(np.complex128)
+
+    def residual(basis_input):
+        _, basis = temporal_basis(basis_input)
+        retained = basis[:, 1:]
+        filtered = iq[window].reshape(-1, frames) @ retained @ retained.conj().T
+        return np.linalg.norm(filtered) / np.linalg.norm(iq[window])
+
+    assert residual(iq[window]) < 0.05
+    assert residual(iq) > 0.5
