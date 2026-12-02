@@ -15,6 +15,7 @@ from rcabeam.opw import opw, opw_numpy
 from rcabeam.power import power_doppler
 from rcabeam.sim import RCAGeometry, delay_rca_channel_data, delay_rca_channels, simulate_point
 from rcabeam.stsw import st_sw_pd, st_sw_weights
+from rcabeam.velocity import kasai_velocity, nyquist_velocity, xdoppler_velocity
 from rcabeam.xdoppler import compound_rc_cr, xdoppler_pd, xdoppler_signal
 
 __all__ = [
@@ -30,6 +31,8 @@ __all__ = [
     "dmas_ccf_acf_from_channels",
     "ensemble_pd_from_channels",
     "fast_pd_from_channels",
+    "kasai_velocity",
+    "nyquist_velocity",
     "opw",
     "opw_numpy",
     "opw_pd_from_channels",
@@ -46,4 +49,5 @@ __all__ = [
     "xdoppler_pd",
     "xdoppler_pd_from_channels",
     "xdoppler_signal",
+    "xdoppler_velocity",
 ]

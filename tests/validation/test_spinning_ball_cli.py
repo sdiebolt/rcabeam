@@ -137,3 +137,31 @@ def test_seeds_reach_the_ball_and_the_tissue(modules, monkeypatch, tmp_path):
     monkeypatch.setattr(field_ii, "assemble_tissue", lambda *a, **kw: (rc[..., 0], rc[..., 0]))
     cli.main(["add-tissue", "--work-dir", str(tmp_path), "--seed", "99"])
     assert calls["tissue"].seed == 99
+
+
+def test_velocity_compares_the_estimators_on_the_chosen_recording(modules, monkeypatch, tmp_path):
+    cli, field_ii, analysis = modules
+    analysis.save(tmp_path / "rf.npz", _recording(field_ii, analysis, tissue=True))
+    seen = {}
+    monkeypatch.setattr(
+        analysis, "velocity_estimators", lambda recording, **kw: seen.update(kw, tissue=recording.tissue) or ({}, 0.0)
+    )
+    monkeypatch.setattr(analysis, "render_estimators", lambda *a, **kw: seen.update(shown=True))
+    cli.main(
+        [
+            "velocity",
+            "--work-dir",
+            str(tmp_path),
+            "--clutter-rank",
+            "4",
+            "--window",
+            "5",
+            "--snr-db",
+            "0",
+            "--no-tissue",
+        ]
+    )
+    assert seen["clutter_rank"] == 4 and seen["window"] == 5 and seen["snr_db"] is None
+    assert seen["tissue"] is None and seen["shown"]
+    with pytest.raises(SystemExit, match="2"):
+        cli.main(["velocity", "--work-dir", str(tmp_path), "--window", "0"])

@@ -428,9 +428,17 @@ def iq_from_rf(rf, t_start, mode):
         blocks = rf[:usable].reshape(usable // 4, 4, *rf.shape[1:])
         q = retime(blocks[:, 1].astype(np.float64), 0.25) if "retimed" in flags else blocks[:, 1]
         return (blocks[:, 0] - 1j * q).astype(np.complex64), f0
-    decimation = {"ideal-15": 4, "ideal-30": 2}.get(mode)
+    if mode == "ideal-15-hilbert":
+        # The analytic signal of the bandpassed RF, mixed down and decimated without further filtering: the same band
+        # edges as the direct-sampling variants, so what separates them from it is the quadrature lag alone.
+        t = t_start + np.arange(rf.shape[0]) / RF_RATE_HZ
+        analytic = hilbert(anti_alias(rf), axis=0) * np.exp(-2j * np.pi * f0 * t).reshape(-1, *([1] * (rf.ndim - 1)))
+        return analytic[::4].astype(np.complex64), f0
+    decimation = {"ideal-15": 4, "ideal-30": 2}.get(mode.removesuffix("-aa"))
     if decimation is None:
         raise ValueError(f"Unknown acquisition mode {mode!r}")
+    if mode.endswith("-aa"):
+        rf = anti_alias(rf)  # The same bandpass as the direct-sampling variants, for a like-for-like reference.
     t = t_start + np.arange(rf.shape[0]) / RF_RATE_HZ
     mixed = 2 * rf * np.exp(-2j * np.pi * f0 * t).reshape(-1, *([1] * (rf.ndim - 1)))
     return resample_poly(mixed, 1, decimation, axis=0).astype(np.complex64), RF_RATE_HZ / decimation
