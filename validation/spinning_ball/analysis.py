@@ -327,21 +327,19 @@ def velocity_estimators(
     mode="ideal-15",
     snr_db=20.0,
     clutter_rank=0,
-    full_rate_rank=None,
     window=3,
     step=0.05e-3,
 ):
     """Compare axial velocity estimators on the ball, with the apertures staggered as in the XDoppler velocity paper.
 
-    The staggered sequence has a volume period of two frame periods. Returns ``{name: scores}`` for the Kasai estimator
-    on the OPW sum of the staggered apertures, the XDoppler estimator without and with spatial averaging, and, as a
-    reference, Kasai on OPW at the full frame rate. ``clutter_rank`` is the rank removed from each staggered
-    aperture, ``full_rate_rank`` that removed from the full-rate ensemble (default: twice as many, for twice the frames).
+    The staggered sequence has a volume period of two frame periods. Returns ``({name: scores}, limit)`` for the Kasai
+    estimator on the OPW sum of the staggered apertures, the XDoppler estimator without and with spatial averaging, and
+    the XDoppler estimator on RC-FMAS sub-volumes; ``limit`` is the Kasai Nyquist velocity of the sequence.
+    ``clutter_rank`` is the rank removed from each staggered aperture.
     """
     ball, sequence, t_start = recording.ball, recording.sequence, recording.t_start
     if recording.tissue is None:
-        clutter_rank = full_rate_rank = 0
-    full_rate_rank = 2 * clutter_rank if full_rate_rank is None else full_rate_rank
+        clutter_rank = 0
     grid = volume_grid(ball, step)
     gx, gy, _, radius = _regions(ball, grid)
     inside = radius <= EVALUATION_RADIUS * ball.radius
@@ -361,16 +359,10 @@ def velocity_estimators(
     estimates[f"XDoppler on RC-FMAS, {window}x{window}x{window} average"] = xdoppler_velocity(
         fmas_rc, fmas_cr, period, f0, window=window
     )
-    full_rc, full_cr, rate = acquire(rc, cr, t_start, mode, full_rate_rank)
-    full = beamform_ensemble(full_rc, full_cr, angles, start, grid, _geometry(rate))
-    estimates["Kasai on OPW, every frame"] = kasai_velocity(full, 1.0 / sequence.prf_hz, f0)
     scores = {name: _estimator_scores(v, truth, inside, limit) for name, v in estimates.items()}
     for name in scores:
-        every_frame = name.endswith("every frame")
         estimator = "kasai" if name.startswith("Kasai") else "xdoppler"
-        scores[name]["nyquist_mm_s"] = (
-            nyquist_velocity(1.0 / sequence.prf_hz if every_frame else period, f0, estimator=estimator) * 1e3
-        )
+        scores[name]["nyquist_mm_s"] = nyquist_velocity(period, f0, estimator=estimator) * 1e3
     return scores, limit
 
 
@@ -399,8 +391,8 @@ def render_estimators(console, recording: Recording, snr_db, clutter_rank, score
         )
     console.print(table)
     console.print(
-        "[dim]mm/s inside 0.7 of the ball radius. The first three rows use RC from even frames and CR from odd ones "
-        "(volume period of two frames); the last uses every frame. 'Below' and 'above' split the voxels by the "
+        "[dim]mm/s inside 0.7 of the ball radius. All rows use RC from even frames and CR from odd ones "
+        "(volume period of two frames). 'Below' and 'above' split the voxels by the "
         "Kasai Nyquist limit of the staggered sequence.[/dim]"
     )
 

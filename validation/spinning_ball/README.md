@@ -25,8 +25,8 @@ uv run --no-sync python -m validation.spinning_ball velocity --clutter-rank 4   
   map is brought to an amplitude scale first, using the exponent measured by doubling the RF.
 - **Velocity estimators:** `velocity` emulates the sequence of Leroy et al. (Ultrasonics 166, 2026) from the same recording, with
   RC from the even frames and CR from the odd ones (a volume period of two frames), filters each aperture on its own and compares Kasai on
-  the OPW sum with the paper's XDoppler estimator (`rcabeam.velocity`), and with Kasai on every frame as a reference. The estimator also
-  runs on RC-FMAS sub-volumes.
+  the OPW sum with the paper's XDoppler estimator (`rcabeam.velocity`), which also runs on RC-FMAS sub-volumes. Rows and columns always
+  transmit in separate events, so there is no simultaneous-RC-and-CR reference.
 - **Clutter filter:** with tissue present the channel data are filtered with a joint SVD across frames before beamforming
   (`--clutter-rank`, two components by default). Without it the tissue, about 43 dB above the ball, hides the ball.
   Several ranks give a sweep: velocity error, the share of the ball's power kept, and the contrast and Dice of each method.
@@ -46,5 +46,6 @@ uv run --no-sync python -m validation.spinning_ball velocity --clutter-rank 4   
 - **Acquisition modes:** `bs100bw` is direct quadrature sampling (I and Q from consecutive RF samples), `ideal-15` and
   `ideal-30` demodulate by mixing and lowpass filtering.
 - **Checked against:** a single point scatterer, which rcabeam's OPW focuses at the true position in every mode.
-- **Limits:** frames are fired at once (no motion between angles), the tissue moves rigidly along z only (static, or a sinusoid), so its clutter has a low rank,
+- **Limits:** frames are fired at once (the scatterers do not move between the angles of a block, so intra-block
+  decorrelation is not modelled), the tissue moves rigidly along z only (static, or a sinusoid), so its clutter has a low rank,
   there is no attenuation, and the ball's scatterer density is about 10 per resolution cell. The simulation parameters are in `field_ii.py` in this folder.
