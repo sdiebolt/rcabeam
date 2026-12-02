@@ -35,3 +35,6 @@ validate-ball *args:
 
 validate-bti *args:
     uv run --no-sync python -m validation.bti {{args}}
+
+compare-bti *args:
+    uv run --no-sync python -m validation.bti_compare {{args}}

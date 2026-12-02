@@ -46,4 +46,4 @@ def test_rejects_invalid_arguments():
         with pytest.raises(SystemExit, match="2"):
             bti.main(argv)
     with pytest.raises(ValueError, match="config"):
-        bti.simulate_scatterers(np.zeros((1, 3)), np.ones(1), bti.probe(4), np.zeros(1), 10, 0.0, "RR")
+        bti.simulate_scatterers(np.zeros((1, 3)), np.ones(1), bti.probe(4), np.zeros(1), 10, 0.0, "XY")

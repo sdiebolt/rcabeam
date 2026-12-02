@@ -22,6 +22,12 @@ configuration; ``validation/bti.py`` shows how.
 
 ``tensor_orientation`` turns a coherence map into a fiber direction and a 2-D fractional anisotropy.
 
+Other RCA-BTI methods: Pham et al. (Ultrasound Med. Biol. 2026) rotate the probe with a motor and
+fit an ellipse to the coherence measured in each direction; Chen & Li (IEEE IUS 2026, simulation
+only) compound groups of plane waves into a virtual 2-D array per acquisition and merge one component
+of each acquisition's coherence ellipse. ``validation/bti_compare.py`` runs both, and a rotated linear
+probe, against these estimators.
+
 Conventions follow ``rcabeam.sim``: RC transmits plane waves steered in y and receives on columns
 at ``x = x_el``; CR the reverse. Directions are in degrees from the x axis in the (x, y) plane,
 modulo 180. The estimators need the whole receive aperture: build ``geom`` with ``fnumber=None``,
