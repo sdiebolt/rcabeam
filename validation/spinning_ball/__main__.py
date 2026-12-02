@@ -59,9 +59,6 @@ def main(argv=None):
         "--mode", default="ideal-15", choices=["ideal-15", "bs100bw", "bs100bw-aa", "bs100bw-aa-retimed"]
     )
     velocity.add_argument("--no-tissue", action="store_true", help="Ignore the tissue in the recording")
-    velocity.add_argument(
-        "--dmas", action="store_true", help="Also score the DMAS-style sub-volumes (slow; use --step-mm 0.1)"
-    )
     velocity.add_argument("--step-mm", type=float, default=0.05, help="Voxel size of the imaging grid")
     score = sub.add_parser("score", help="Beamform the cached RF in every acquisition mode and score every method")
     score.add_argument(
@@ -158,7 +155,6 @@ def main(argv=None):
             clutter_rank=args.clutter_rank,
             window=args.window,
             step=args.step_mm * 1e-3,
-            dmas=args.dmas,
         )
         spinning_ball.render_estimators(Console(), recording, snr_db, args.clutter_rank, result)
         return result

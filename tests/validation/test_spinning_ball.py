@@ -213,22 +213,3 @@ def test_aggregate_renders_one_row_per_method_and_mode(modules):
     )
     text = output.getvalue()
     assert "2 recordings" in text and "±" in text and "OPW" in text and "bs100bw" in text
-
-
-@pytest.mark.cuda_extension
-def test_dmas_subvolumes_are_the_compressed_channel_sums_with_nonnegative_weights(modules):
-    from rcabeam import RCAGeometry, delay_rca_channel_data, signed_sqrt
-
-    _, spinning_ball = modules
-    rng = np.random.default_rng(4)
-    el = np.linspace(-1.2e-3, 1.2e-3, 7)
-    geom = RCAGeometry(x_el=el, y_el=el, fs=20e6, f_demod=15e6, fnumber=1)
-    angles = np.array([-0.1, 0.0, 0.08])
-    grid = (np.linspace(-0.6e-3, 0.6e-3, 3), np.linspace(4.5e-3, 6.0e-3, 5), np.linspace(-0.6e-3, 0.6e-3, 3))
-    shape = (48, el.size, angles.size, 2)
-    iq_rc, iq_cr = ((rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64) for _ in range(2))
-    rc, cr, weights = spinning_ball.dmas_subvolumes(iq_rc, iq_cr, 4.9e-6, angles, grid, geom)
-    assert rc.shape == cr.shape == weights.shape == (3, 5, 3, 2)
-    channels, _, _ = delay_rca_channel_data(iq_rc[..., 1], angles, 4.9e-6, grid, geom, "RC")
-    np.testing.assert_allclose(rc[..., 1], signed_sqrt(channels).sum(axis=-1), rtol=1e-4, atol=1e-4)
-    assert np.isfinite(weights).all() and (weights >= 0).all()
