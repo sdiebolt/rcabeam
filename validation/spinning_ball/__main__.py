@@ -24,11 +24,13 @@ def main(argv=None):
     sim.add_argument("--frames", type=int, default=200)
     sim.add_argument("--angles", type=int, default=16, help="Plane-wave angles between -8 and 8 degrees")
     sim.add_argument("--prf", type=float, default=500.0, help="Frame rate in Hz")
+    sim.add_argument("--seed", type=int, default=7, help="Seed of the scatterer positions and amplitudes")
     tissue = sub.add_parser(
         "add-tissue", help="Simulate tissue (static or pulsating) around the cached ball and add it to the recording"
     )
     tissue.add_argument("--work-dir", type=Path, default=DEFAULT_DIR)
     tissue.add_argument("--workers", type=int, default=24)
+    tissue.add_argument("--seed", type=int, default=11, help="Seed of the tissue scatterers")
     tissue.add_argument("--density", type=float, default=5000.0, help="Scatterers per mm^3")
     tissue.add_argument(
         "--amplitude", type=float, default=30.0, help="Tissue scatterer amplitude against 1 for the ball"
@@ -46,7 +48,9 @@ def main(argv=None):
     tissue.add_argument("--name", default="tissue", help="Prefix of the tissue files in the work directory")
     tissue.add_argument("--output", type=Path, help="Recording to write (default: update rf.npz)")
     score = sub.add_parser("score", help="Beamform the cached RF in every acquisition mode and score every method")
-    score.add_argument("--work-dir", type=Path, default=DEFAULT_DIR)
+    score.add_argument(
+        "--work-dir", type=Path, nargs="+", default=[DEFAULT_DIR], help="Several recordings (seeds) give mean and std"
+    )
     score.add_argument(
         "--snr-db", type=float, default=20.0, help="RF noise below the ball's echo; 0 or less disables it"
     )
@@ -75,7 +79,7 @@ def main(argv=None):
         from validation.spinning_ball import analysis as spinning_ball
         from validation.spinning_ball import field_ii
 
-        ball = field_ii.Ball(radius=args.radius_mm * 1e-3, scatterers=args.scatterers, omega=args.omega)
+        ball = field_ii.Ball(radius=args.radius_mm * 1e-3, scatterers=args.scatterers, omega=args.omega, seed=args.seed)
         angles = tuple(float(a) for a in np.linspace(-8.0, 8.0, args.angles))
         sequence = field_ii.Sequence(angles_deg=angles, frames=args.frames, prf_hz=args.prf)
         field_ii.simulate(ball, sequence, args.work_dir, workers=args.workers)
@@ -100,6 +104,7 @@ def main(argv=None):
             motion_amplitude=args.motion_um * 1e-6,
             motion_hz=args.motion_hz,
             states=args.states,
+            seed=args.seed,
             chunk=60_000 if args.motion_um else 40_000,
         )
         args_rest = (recording.ball, recording.sequence, args.work_dir)
@@ -123,19 +128,33 @@ def main(argv=None):
 
     from validation.spinning_ball import analysis as spinning_ball
 
-    recording = spinning_ball.load(args.work_dir / args.rf)
-    if args.no_tissue:
-        recording = dataclasses.replace(recording, tissue=None, tissue_rc=None, tissue_cr=None)
+    recordings = []
+    for work_dir in args.work_dir:
+        recording = spinning_ball.load(work_dir / args.rf)
+        if args.no_tissue:
+            recording = dataclasses.replace(recording, tissue=None, tissue_rc=None, tissue_cr=None)
+        recordings.append(recording)
+    recording = recordings[0]
     snr_db = args.snr_db if args.snr_db > 0 else None
     console = Console()
-    if args.clutter_rank and len(args.clutter_rank) > 1:
+    sweep = args.clutter_rank and len(args.clutter_rank) > 1
+    if sweep:
         if recording.tissue is None:
             parser.error("A clutter-rank sweep needs a recording with tissue")
+        if len(recordings) > 1:
+            parser.error("A clutter-rank sweep takes one recording; give one rank to average several")
         spinning_ball.render_sweep(
             console, recording, snr_db, *spinning_ball.sweep(recording, args.clutter_rank, snr_db=snr_db)
         )
         return None
     rank = args.clutter_rank[0] if args.clutter_rank else (2 if recording.tissue is not None else 0)
+    if len(recordings) > 1:
+        runs = [
+            spinning_ball.run(each, modes=tuple(args.modes), snr_db=snr_db, clutter_rank=rank)[1:]
+            for each in recordings
+        ]
+        spinning_ball.render_aggregate(console, recording, snr_db, rank, spinning_ball.aggregate(runs))
+        return None
     grid, velocity, scores = spinning_ball.run(recording, modes=tuple(args.modes), snr_db=snr_db, clutter_rank=rank)
     spinning_ball.render(console, recording, snr_db, rank, velocity, scores)
     if args.output:

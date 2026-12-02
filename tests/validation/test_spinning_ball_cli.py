@@ -106,3 +106,34 @@ def test_score_runs_one_clutter_rank_or_a_sweep(modules, monkeypatch, tmp_path):
 def test_invalid_numbers_are_rejected(modules, args):
     with pytest.raises(SystemExit, match="2"):
         modules[0].main(args)
+
+
+def test_score_averages_several_recordings_and_rejects_a_sweep_across_them(modules, monkeypatch, tmp_path):
+    cli, field_ii, analysis = modules
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        analysis.save(tmp_path / name / "rf.npz", _recording(field_ii, analysis, tissue=True))
+    seen = {"runs": 0}
+    monkeypatch.setattr(analysis, "run", lambda recording, **kw: seen.update(runs=seen["runs"] + 1) or ((), {}, {}))
+    monkeypatch.setattr(analysis, "aggregate", lambda runs: seen.update(aggregated=len(runs)) or "stats")
+    monkeypatch.setattr(
+        analysis, "render_aggregate", lambda console, recording, snr, rank, stats: seen.update(shown=stats)
+    )
+    cli.main(["score", "--work-dir", str(tmp_path / "a"), str(tmp_path / "b"), "--clutter-rank", "4"])
+    assert seen["runs"] == 2 and seen["aggregated"] == 2 and seen["shown"] == "stats"
+    with pytest.raises(SystemExit, match="2"):
+        cli.main(["score", "--work-dir", str(tmp_path / "a"), str(tmp_path / "b"), "--clutter-rank", "1", "4"])
+
+
+def test_seeds_reach_the_ball_and_the_tissue(modules, monkeypatch, tmp_path):
+    cli, field_ii, _ = modules
+    calls = {}
+    rc = np.zeros((16, 4, 3, 5), np.float32)
+    monkeypatch.setattr(field_ii, "simulate", lambda ball, sequence, work_dir, **kw: calls.update(ball=ball))
+    monkeypatch.setattr(field_ii, "assemble", lambda *a, **kw: (rc, rc, 8e-6, 1.0))
+    cli.main(["simulate", "--work-dir", str(tmp_path), "--seed", "42", "--frames", "5", "--angles", "3"])
+    assert calls["ball"].seed == 42
+    monkeypatch.setattr(field_ii, "simulate_tissue", lambda tissue, *a, **kw: calls.update(tissue=tissue))
+    monkeypatch.setattr(field_ii, "assemble_tissue", lambda *a, **kw: (rc[..., 0], rc[..., 0]))
+    cli.main(["add-tissue", "--work-dir", str(tmp_path), "--seed", "99"])
+    assert calls["tissue"].seed == 99

@@ -172,3 +172,44 @@ def test_tissue_motion_is_described_in_the_output(modules):
     field_ii, spinning_ball = modules
     assert spinning_ball._motion(field_ii.Tissue()) == "static"
     assert spinning_ball._motion(field_ii.Tissue(motion_amplitude=20e-6, motion_hz=5.0)) == "pulsating 20 um at 5 Hz"
+
+
+def _fake_run(offset):
+    velocity = {"ideal-15": {"bias_mm_s": offset, "rmse_mm_s": 1.0 + offset, "correlation": 0.99, "slope": 0.9}}
+    scores = {
+        "opw": {
+            "ideal-15": {"contrast_db": 30.0 + offset, "dice": 0.9, "cv": 0.1, "center_mm": 0.01, "difference": 0.0},
+            "bs100bw": {"contrast_db": 29.0 + offset, "dice": 0.9, "cv": 0.1, "center_mm": 0.01, "difference": 0.05},
+        }
+    }
+    return velocity, scores
+
+
+def test_aggregate_reports_the_mean_and_sample_std_over_recordings(modules):
+    _, spinning_ball = modules
+    count, velocity, scores = spinning_ball.aggregate([_fake_run(0.0), _fake_run(1.0), _fake_run(2.0)])
+    assert count == 3
+    assert velocity["ideal-15"]["rmse_mm_s"] == pytest.approx((2.0, 1.0))
+    assert velocity["ideal-15"]["correlation"] == pytest.approx((0.99, 0.0))
+    assert scores["opw"]["bs100bw"]["contrast_db"] == pytest.approx((30.0, 1.0))
+    single = spinning_ball.aggregate([_fake_run(0.5)])
+    assert single[2]["opw"]["ideal-15"]["dice"] == (0.9, 0.0)
+
+
+def test_aggregate_renders_one_row_per_method_and_mode(modules):
+    import io
+
+    from rich.console import Console
+
+    field_ii, spinning_ball = modules
+    output = io.StringIO()
+    aggregated = spinning_ball.aggregate([_fake_run(0.0), _fake_run(1.0)])
+    spinning_ball.render_aggregate(
+        Console(file=output, width=140, color_system=None),
+        _recording(field_ii, spinning_ball, False),
+        20.0,
+        0,
+        aggregated,
+    )
+    text = output.getvalue()
+    assert "2 recordings" in text and "±" in text and "OPW" in text and "bs100bw" in text

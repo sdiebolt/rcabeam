@@ -305,6 +305,73 @@ def sweep(recording: Recording, ranks, *, methods=tuple(METHODS), snr_db=20.0, s
     return velocity, scores, kept
 
 
+VELOCITY_METRICS = ("bias_mm_s", "rmse_mm_s", "correlation", "slope")
+MAP_METRICS = ("contrast_db", "dice", "cv", "center_mm", "difference")
+
+
+def aggregate(runs):
+    """Mean and sample standard deviation over recordings of every score.
+
+    ``runs`` holds one ``(velocity, scores)`` pair per recording, as returned by ``run`` after its grid. The result
+    maps each mode to ``{metric: (mean, std)}`` for the velocity and each method and mode likewise for the maps.
+    """
+
+    def stats(values):
+        values = np.asarray(values, float)
+        return float(values.mean()), float(values.std(ddof=1)) if len(values) > 1 else 0.0
+
+    velocity = {mode: {m: stats([v[mode][m] for v, _ in runs]) for m in VELOCITY_METRICS} for mode in runs[0][0]}
+    scores = {
+        method: {
+            mode: {
+                m: stats([s[method][mode][m] for _, s in runs]) for m in MAP_METRICS if m in runs[0][1][method][mode]
+            }
+            for mode in by_mode
+        }
+        for method, by_mode in runs[0][1].items()
+    }
+    return len(runs), velocity, scores
+
+
+def render_aggregate(console, recording: Recording, snr_db, clutter_rank, aggregated):
+    count, velocity, scores = aggregated
+    pm = lambda pair, fmt: (fmt + " ± " + fmt).format(*pair)  # noqa: E731
+    title = f"{count} recordings, SNR {'none' if snr_db is None else f'{snr_db:g} dB'}"
+    if recording.tissue is not None:
+        title += f", tissue ({_motion(recording.tissue)})"
+    if clutter_rank:
+        title += f", clutter rank {clutter_rank}"
+    table = Table(title=f"OPW axial velocity, mean ± std: {title}")
+    for label in ("Mode", "Bias mm/s", "RMSE mm/s", "Correlation", "Slope"):
+        table.add_column(label, justify="left" if label == "Mode" else "right")
+    for mode, r in velocity.items():
+        table.add_row(
+            mode,
+            pm(r["bias_mm_s"], "{:+.2f}"),
+            pm(r["rmse_mm_s"], "{:.2f}"),
+            pm(r["correlation"], "{:.4f}"),
+            pm(r["slope"], "{:.3f}"),
+        )
+    console.print(table)
+    table = Table(title="Frame-reduced maps, mean ± std")
+    for label in ("Method", "Mode", "Contrast dB", "Dice", "vs reference"):
+        table.add_column(label, justify="left" if label in ("Method", "Mode") else "right")
+    for method, by_mode in scores.items():
+        for index, (mode, r) in enumerate(by_mode.items()):
+            table.add_row(
+                METHODS[method] if index == 0 else "",
+                mode,
+                pm(r["contrast_db"], "{:.1f}"),
+                pm(r["dice"], "{:.3f}"),
+                "ref" if mode == REFERENCE_MODE else pm(r["difference"], "{:.3f}"),
+                end_section=index == len(by_mode) - 1,
+            )
+    console.print(table)
+    console.print(
+        "[dim]Each recording is an independent scatterer realisation; std is the sample standard deviation across them.[/dim]"
+    )
+
+
 def _motion(tissue: Tissue):
     """Short description of how a tissue moves."""
     return f"pulsating {tissue.motion_amplitude * 1e6:g} um at {tissue.motion_hz:g} Hz" if tissue.moving else "static"
