@@ -45,19 +45,27 @@ iq = beamform_ensemble(rc, cr, angles, t_start, (x, z, y), geom)  # adds a frame
 ```
 
 - **Clutter filtering:** `svd_clutter_filter(iq, rank_start=...)` before `power_doppler`. For XDoppler, filter the separate RC/CR ensembles from `beamform_apertures`, then take `abs(mean(r * q.conj(), axis=-1))`. GPU filters are in `rcabeam.gpu_clutter`.
-- **Interpolation:** `interpolation="linear"` (default), `"nearest"` or `"cubic"` (Catmull-Rom) sets how channel IQ is interpolated in fast time. Cubic is about 1.5x slower and much more accurate when the IQ rate is close to the signal bandwidth; `examples/benchmark_interpolation.py` quantifies this.
+- **Interpolation:** `interpolation="linear"` (default), `"nearest"` or `"cubic"` (Catmull-Rom) sets how channel IQ is interpolated in fast time. Cubic is about 1.5x slower and much more accurate when the IQ rate is close to the signal bandwidth; `validation/interpolation.py` quantifies this.
 - **int16 input:** `OpwWorkspace.pack_int16` takes Verasonics BS-mode data, interleaved int16 `(I, Q)` shaped `(samples, channels, angles, frames, 2)`, and converts it to `I - jQ` on the GPU, halving the transfer. I and Q are taken as simultaneous, but the BS modes sample Q a quarter carrier period after I; see `rcabeam.iq` for what this assumes and how large the effect was in simulation.
 - **Repeated acquisitions:** `rcabeam.gpu.OpwWorkspace` reuses device buffers. Native callers can use the [C API](include/rcabeam.h).
 
-## Examples
+## Layout
+
+- `examples/`: how to use the library (`quickstart.py`, the napari viewer).
+- `benchmarks/`: how fast it is, per method and for the full pipeline including clutter filtering.
+- `validation/`: how accurate it is, against ground truth and against independent simulators (Field II).
+- `support/`: the RC15gV probe, scenes and GPU monitor shared by the above. `tools/`: small utilities.
+
+Run everything from the repository root as a module, or through `just`:
 
 ```bash
-uv run --no-sync examples/benchmark.py --output after.json   # full pipeline (upload, SVD filter, beamform) of every method
-uv run --no-sync examples/benchmark.py --compare before.json after.json   # per-method changes, no GPU needed
-uv run --no-sync examples/benchmark_clutter.py   # GPU clutter filters against the SVD reference
-uv run --no-sync examples/benchmark_interpolation.py   # interpolation error against the IQ sampling rate
-uv run --no-sync examples/visualize.py   # all methods in napari
-uv run --no-sync examples/spinning_ball.py benchmark   # Doppler velocity of a Field II spinning ball (see examples/field_ii)
+uv run --no-sync python -m examples.quickstart                       # Locate a simulated point scatterer.
+uv run --no-sync python -m examples.visualize                        # All methods in napari.
+uv run --no-sync python -m benchmarks.timing --output after.json     # Full pipeline (upload, SVD filter, beamform), every method.
+uv run --no-sync python -m benchmarks.timing --compare before.json after.json   # Per-method changes, no GPU needed.
+uv run --no-sync python -m benchmarks.clutter                        # GPU clutter filters against the SVD reference.
+uv run --no-sync python -m validation.interpolation                  # Interpolation error against the IQ sampling rate.
+uv run --no-sync python -m validation.spinning_ball score            # Field II spinning ball; see validation/spinning_ball/README.md.
 ```
 
-Use `--help` on any script for options. Benchmarks use a synthetic RC15gV scene and need a GPU with several GiB free; on a 12 GiB card, close other GPU programs first.
+Use `--help` on any of them for options. Benchmarks use a synthetic RC15gV scene and need a GPU with several GiB free; on a 12 GiB card, close other GPU programs first.

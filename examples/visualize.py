@@ -25,10 +25,10 @@ def main(argv=None):
         parser.error("--load uses the scene and view in the saved file")
 
     if args.load:
-        from _support.rca_visualization import open_saved
+        from examples.viewer.rca_visualization import open_saved
 
         return open_saved(args.load, show=not args.headless)
-    from _support.rca_visualization import main as reconstruct
+    from examples.viewer.rca_visualization import main as reconstruct
 
     return reconstruct(show=not args.headless, scene=args.scene or "targets", view=args.view or "all", save=args.save)
 

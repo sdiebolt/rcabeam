@@ -51,5 +51,9 @@ exclude = [".venv"]
 select = ["E", "F", "I", "UP", "B", "RUF"]
 ignore = ["E501"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["rcabeam", "support", "benchmarks", "validation", "examples", "tools"]
+
 [tool.pytest.ini_options]
+pythonpath = ["."]  # The repository root, for the support, benchmarks, validation, examples and tools packages.
 markers = ["cuda_extension: executes kernels in the compiled rcabeam CUDA module"]
