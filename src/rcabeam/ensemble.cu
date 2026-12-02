@@ -319,6 +319,14 @@ __global__ void dmas_batched(const float2 *rc, const float2 *cr,
     atomicAdd(pd + 2 * voxel, pr / nt);
 }
 
+// Method 6 compresses each angle's channel sum like RC-FMAS but, like method 5, returns the RC and CR sums apart.
+__host__ __device__ constexpr bool compresses_angles(int method) {
+  return method == 2 || method == 6;
+}
+__host__ __device__ constexpr bool returns_apertures(int method) {
+  return method == 5 || method == 6;
+}
+
 constexpr int REGISTER_FRAMES = 8;
 
 template <int METHOD, bool HALF = false, int INTERP = INTERPOLATION_LINEAR>
@@ -346,7 +354,7 @@ __global__ void beamform_tiled(const float2 *rc, const float2 *cr,
         size_t frame = frame0 + t * FRAME_LANES;
         float2 vr = interpolate<HALF, INTERP>(rc, pr, ns, nc, na, nt, ch, a, frame);
         float2 vq = interpolate<HALF, INTERP>(cr, pq, ns, nc, na, nt, ch, a, frame);
-        if (METHOD == 2) {
+        if (compresses_angles(METHOD)) {
           ar[t] = add(ar[t], vr);
           aq[t] = add(aq[t], vq);
         } else {
@@ -355,7 +363,7 @@ __global__ void beamform_tiled(const float2 *rc, const float2 *cr,
         }
       }
     }
-    if (METHOD == 2) {
+    if (compresses_angles(METHOD)) {
 #pragma unroll
       for (int t = 0; t < REGISTER_FRAMES; ++t) {
         r[t] = add(r[t], root(ar[t]));
@@ -363,7 +371,7 @@ __global__ void beamform_tiled(const float2 *rc, const float2 *cr,
       }
     }
   }
-  if constexpr (METHOD == 5) {
+  if constexpr (returns_apertures(METHOD)) {
     for (int t = 0; t < REGISTER_FRAMES; ++t) {
       size_t frame = frame0 + t * FRAME_LANES;
       if (frame < nt) {
@@ -440,7 +448,7 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
   constexpr int OPW_FRAME_COLUMNS = FRAME_LANES / VOXELS_PER_WARP;
   static_assert(VOXELS_PER_WARP > 0 && FRAME_LANES % VOXELS_PER_WARP == 0);
   static_assert(BATCH_FRAMES % (OPW_FRAME_COLUMNS * OPW_VECTOR_FRAMES) == 0);
-  static_assert(METHOD == 0 || METHOD == 1 || METHOD == 2 || METHOD == 5);
+  static_assert(METHOD == 0 || METHOD == 1 || METHOD == 2 || METHOD == 5 || METHOD == 6);
   static_assert(!HALF || METHOD == 0, "FP16 storage is OPW-only");
   constexpr int THREAD_FRAMES = BATCH_FRAMES / OPW_FRAME_COLUMNS;
   constexpr unsigned mask = 0xffffffff;
@@ -534,7 +542,7 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
                 }
                 float2 v0 = make_float2(value.x, value.y);
                 float2 v1 = make_float2(value.z, value.w);
-                if constexpr (METHOD == 2) {
+                if constexpr (compresses_angles(METHOD)) {
                   angle_sum[tile * 2] =
                       complex_mac(phase, v0, angle_sum[tile * 2]);
                   angle_sum[tile * 2 + 1] =
@@ -553,7 +561,7 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
         // Finish every shared read before any lane overwrites the next group.
         __syncwarp(mask);
       }
-      if constexpr (METHOD == 2) {
+      if constexpr (compresses_angles(METHOD)) {
 #pragma unroll
         for (int item = 0; item < THREAD_FRAMES; ++item) {
           if (config == 0)
@@ -569,7 +577,7 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
   for (int item = 0; item < THREAD_FRAMES; ++item) {
     unsigned frame = frame0 + (item / 2) * OPW_FRAME_COLUMNS * 2 + item % 2;
     if (voxel < nv && frame < nt) {
-      if constexpr (METHOD == 5) {
+      if constexpr (returns_apertures(METHOD)) {
         // Separate apertures, ordered RC then CR; PD stays zero.
         signal[2 * static_cast<size_t>(voxel) * nt + frame] = r[item];
         signal[(2 * static_cast<size_t>(voxel) + 1) * nt + frame] = q[item];
@@ -587,7 +595,7 @@ opw_cooperative(const float2 *rc, const float2 *cr, const float4 *rx,
       }
     }
   }
-  if constexpr (METHOD != 5) {
+  if constexpr (!returns_apertures(METHOD)) {
     for (int offset = OPW_FRAME_COLUMNS / 2; offset > 0; offset >>= 1) {
       power += __shfl_down_sync(mask, power, offset, OPW_FRAME_COLUMNS);
       if (METHOD == 1)
@@ -878,7 +886,7 @@ static rcabeam_status ensemble_impl(
     float fd, float fn, int method, int k) {
   if (!rc || !cr || !scan || !xe || !ye || !angles || !starts || !pd ||
       ns < 2 || !nc || !na || !nt || !nv || c <= 0 || fs <= 0 || method < 0 ||
-      method > 5 || (method == 5 && !signal) || !isfinite(c) || !isfinite(fs) || !isfinite(fd) ||
+      method > 6 || (returns_apertures(method) && !signal) || !isfinite(c) || !isfinite(fs) || !isfinite(fd) ||
       !isfinite(fn))
     return RCABEAM_ERROR_ARGUMENT;
   if (HALF && method != 0)
@@ -922,6 +930,9 @@ static rcabeam_status ensemble_impl(
     break;
   case 5:
     COOPERATIVE_OR_TILED(5, false);
+    break;
+  case 6:
+    COOPERATIVE_OR_TILED(6, false);
     break;
   case 1:
     COOPERATIVE_OR_TILED(1, false);

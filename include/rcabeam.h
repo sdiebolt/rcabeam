@@ -191,9 +191,10 @@ rcabeam_status rcabeam_pack_ensemble_int16_device(const void* source, void* targ
                                                   size_t nt);
 
 /* Packed frame-inner complex64 channels (channels, angles, samples, frames).
- * method: 0 OPW, 1 XDoppler, 2 RC-FMAS, 3 DMAS-CCF-ACF, 4 St-SW, 5 separate aperture IQ.
+ * method: 0 OPW, 1 XDoppler, 2 RC-FMAS, 3 DMAS-CCF-ACF, 4 St-SW, 5 separate aperture IQ, 6 separate aperture IQ after RC-FMAS's per-angle signed square root.
  * pd: 2*n_voxels floats; result is in the even entries after completion.
- * signal: optional complex64 (n_voxels, n_frames) output for methods 0-3.
+ * signal: optional complex64 (n_voxels, n_frames) output for methods 0-3; methods 5 and 6 require
+ * (2 * n_voxels, n_frames), RC then CR.
  * Method 3's signal contains the real DMAS response, not complex IQ.
  * Method 4 requires a null signal pointer. Method 5 requires complex64
  * (n_voxels, 2, n_frames) signal ordered RC then CR, and sets pd to zero.
