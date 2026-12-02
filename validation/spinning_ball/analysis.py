@@ -15,12 +15,9 @@ from rcabeam import (
     RCAGeometry,
     beamform_apertures,
     beamform_ensemble,
-    delay_rca_channel_data,
-    dmas_ccf_acf_core,
     ensemble_pd_from_channels,
     kasai_velocity,
     nyquist_velocity,
-    signed_sqrt,
     xdoppler_velocity,
 )
 from support import probe
@@ -308,29 +305,6 @@ def run(
     return grid, velocity, scores
 
 
-def dmas_subvolumes(iq_rc, iq_cr, start, angles, grid, geom):
-    """Complex per-aperture sub-volumes in the style of DMAS, and DMAS-CCF-ACF's real weights.
-
-    For each frame the channel data of each aperture are delayed and summed over the angles, compressed with the
-    signed square root (which keeps the phase) and summed over the channels; this is the cross-aperture part of the
-    DMAS sum, split by aperture. ``weights`` is the CCF times the ACF of the frame, computed as in DMAS-CCF-ACF from
-    the RC frame and the CR frame with the same index. This is a reference implementation that delays one frame at a
-    time, so it suits a modest grid. Returns ``(rc, cr, weights)``, each shaped (nx, nz, ny, frames).
-    """
-    shape = tuple(len(a) for a in grid)
-    frames = iq_rc.shape[-1]
-    rc, cr = (np.empty((*shape, frames), np.complex64) for _ in range(2))
-    weights = np.empty((*shape, frames), np.float32)
-    for i in range(frames):
-        s_rc, a_rc, n_rc = delay_rca_channel_data(iq_rc[..., i], angles, start, grid, geom, "RC")
-        s_cr, a_cr, n_cr = delay_rca_channel_data(iq_cr[..., i], angles, start, grid, geom, "CR")
-        rc[..., i] = signed_sqrt(s_rc).sum(axis=-1)
-        cr[..., i] = signed_sqrt(s_cr).sum(axis=-1)
-        _, w_ccf, w_acf = dmas_ccf_acf_core(s_rc, s_cr, a_rc, a_cr, ccf_norm=n_rc + n_cr)
-        weights[..., i] = w_ccf * w_acf
-    return rc, cr, weights
-
-
 def _estimator_scores(velocity, truth, inside, limit):
     """Errors of a velocity map in the ball, split by whether the true velocity exceeds the Kasai Nyquist limit."""
     error = (velocity - truth)[inside]
@@ -356,7 +330,6 @@ def velocity_estimators(
     full_rate_rank=None,
     window=3,
     step=0.05e-3,
-    dmas=False,
 ):
     """Compare axial velocity estimators on the ball, with the apertures staggered as in the XDoppler velocity paper.
 
@@ -388,16 +361,6 @@ def velocity_estimators(
     estimates[f"XDoppler on RC-FMAS, {window}x{window}x{window} average"] = xdoppler_velocity(
         fmas_rc, fmas_cr, period, f0, window=window
     )
-    if dmas:
-        dmas_rc, dmas_cr, weights = dmas_subvolumes(iq_rc, iq_cr, start, angles, grid, _geometry(rate))
-        cube = f"{window}x{window}x{window}"
-        estimates[f"XDoppler on DMAS-style, {cube} average"] = xdoppler_velocity(
-            dmas_rc, dmas_cr, period, f0, window=window
-        )
-        root = np.sqrt(weights)  # Weights multiply the correlations, so each signal takes the square root.
-        estimates[f"XDoppler on DMAS-style, CCF x ACF weighted, {cube}"] = xdoppler_velocity(
-            dmas_rc * root, dmas_cr * root, period, f0, window=window
-        )
     full_rc, full_cr, rate = acquire(rc, cr, t_start, mode, full_rate_rank)
     full = beamform_ensemble(full_rc, full_cr, angles, start, grid, _geometry(rate))
     estimates["Kasai on OPW, every frame"] = kasai_velocity(full, 1.0 / sequence.prf_hz, f0)
