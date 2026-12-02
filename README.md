@@ -46,7 +46,7 @@ iq = beamform_ensemble(rc, cr, angles, t_start, (x, z, y), geom)  # adds a frame
 
 - **Clutter filtering:** `svd_clutter_filter(iq, rank_start=...)` before `power_doppler`. For XDoppler, filter the separate RC/CR ensembles from `beamform_apertures`, then take `abs(mean(r * q.conj(), axis=-1))`. GPU filters are in `rcabeam.gpu_clutter`.
 - **Interpolation:** `interpolation="linear"` (default), `"nearest"` or `"cubic"` (Catmull-Rom) sets how channel IQ is interpolated in fast time. Cubic is about 1.5x slower and much more accurate when the IQ rate is close to the signal bandwidth; `validation/interpolation.py` quantifies this.
-- **int16 input:** `OpwWorkspace.pack_int16` takes Verasonics BS-mode data, interleaved int16 `(I, Q)` shaped `(samples, channels, angles, frames, 2)`, and converts it to `I - jQ` on the GPU, halving the transfer. I and Q are taken as simultaneous, but the BS modes sample Q a quarter carrier period after I; `rcabeam.iq` describes what this assumes and how large the effect was on a Field II phantom (velocity unchanged, maps 3.5-10% different, under 1 dB of contrast).
+- **int16 input:** `OpwWorkspace.pack_int16` takes Verasonics BS-mode data, interleaved int16 `(I, Q)` shaped `(samples, channels, angles, frames, 2)`, and converts it to `I - jQ` on the GPU, halving the transfer. I and Q are taken as simultaneous, but the BS modes sample Q a quarter carrier period after I; `rcabeam.iq` describes what this assumes and how large the effect was on a Field II phantom (velocity unchanged; with strong tissue clutter and an SVD filter, maps 4-13% different and about 3 dB less contrast).
 - **Repeated acquisitions:** `rcabeam.gpu.OpwWorkspace` reuses device buffers. Native callers can use the [C API](include/rcabeam.h).
 
 ## Layout
