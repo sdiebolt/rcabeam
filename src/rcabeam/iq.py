@@ -7,11 +7,13 @@ Q is acquired a quarter carrier period after I (direct quadrature sampling; see 
 Verasonics Programming Manual on the sample modes). Pairing them as `I - jQ` assumes the
 envelope changes slowly over that quarter period. The error grows with the envelope's
 bandwidth, so it is small near the carrier and larger at the edges of a wide band. On the independent Field II
-spinning-ball simulation (``validation/spinning_ball``) with the RF bandlimited to the sampled band, pairing the samples
-this way left the velocity untouched but changed the frame-reduced maps by 3.5% (OPW) to 10% (DMAS) and lowered the
-contrast by up to 0.9 dB, against true demodulation; a 16-tap fractional delay on Q brought the maps within 0.5-1.6%.
-Nothing here corrects for it. Without that bandlimiting, direct sampling also folds in energy outside the sampled band,
-which cost 3-5 dB of contrast in the same test.
+spinning-ball simulation (``validation/spinning_ball``), with the RF bandlimited to the sampled band, three scatterer
+seeds gave the following against true demodulation. The velocity is untouched (RMSE 0.35 against 0.36 mm/s). On the
+ball alone the frame-reduced maps differ by 3.5% (OPW) to 10% (DMAS), with under 1 dB of contrast lost. With tissue
+41 dB above the ball and an SVD clutter filter, the maps differ by 4% to 13% and the contrast falls by about 3 dB,
+because the tissue's residual quadrature mismatch no longer cancels in the filter. A 16-tap fractional delay on Q
+roughly halves the map difference and recovers about 1 dB of that contrast. Nothing here corrects for it. Without the
+bandlimiting, direct sampling also folds in energy outside the sampled band, which cost a further 1-2 dB.
 """
 
 from __future__ import annotations

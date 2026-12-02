@@ -199,3 +199,29 @@ def test_hybrid_dmas_only_supports_linear():
     r, q, angles, starts, grid, geom = _scene(2)
     with pytest.raises(ValueError, match="only supports linear"):
         ensemble_pd_from_channels(r, q, angles, starts, grid, geom, method="dmas_hybrid", interpolation="cubic")
+
+
+@pytest.mark.cuda_extension
+@pytest.mark.parametrize("frames", [2, 3, 8, 66])  # Cooperative prefix and tails, plus the scalar fallback.
+def test_fmas_apertures_are_the_compressed_sums_whose_product_is_rc_fmas(frames):
+    from rcabeam import beamform_apertures
+
+    r, q, angles, starts, grid, geom = _scene(frames)
+    ar, aq, *_ = _per_angle(r, q, angles, starts, grid, geom, "linear")
+    ar, aq = np.stack(ar, axis=-1), np.stack(aq, axis=-1)  # (nx, nz, ny, angles, frames)
+    rc, cr = beamform_apertures(r, q, angles, starts, grid, geom, method="rc_fmas")
+    expected_rc, expected_cr = signed_sqrt(ar).sum(axis=-2), signed_sqrt(aq).sum(axis=-2)
+    scale = float(np.abs(expected_rc).max())
+    np.testing.assert_allclose(rc, expected_rc, rtol=2e-3, atol=2e-3 * scale)
+    np.testing.assert_allclose(cr, expected_cr, rtol=2e-3, atol=2e-3 * scale)
+    fmas = beamform_ensemble(r, q, angles, starts, grid, geom, method="rc_fmas")
+    np.testing.assert_allclose(rc * cr, fmas, rtol=5e-3, atol=5e-3 * float(np.abs(fmas).max()))
+
+
+@pytest.mark.cuda_extension
+def test_aperture_method_is_validated():
+    from rcabeam import beamform_apertures
+
+    r, q, angles, starts, grid, geom = _scene(2)
+    with pytest.raises(ValueError, match="method"):
+        beamform_apertures(r, q, angles, starts, grid, geom, method="dmas")

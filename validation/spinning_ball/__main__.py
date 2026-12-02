@@ -47,6 +47,19 @@ def main(argv=None):
     )
     tissue.add_argument("--name", default="tissue", help="Prefix of the tissue files in the work directory")
     tissue.add_argument("--output", type=Path, help="Recording to write (default: update rf.npz)")
+    velocity = sub.add_parser(
+        "velocity", help="Compare the Kasai and the paper's XDoppler velocity estimators with the apertures staggered"
+    )
+    velocity.add_argument("--work-dir", type=Path, default=DEFAULT_DIR)
+    velocity.add_argument("--rf", default="rf.npz", help="Recording in the work directory")
+    velocity.add_argument("--snr-db", type=float, default=20.0)
+    velocity.add_argument("--clutter-rank", type=int, default=0, help="Components removed from each staggered aperture")
+    velocity.add_argument("--window", type=int, default=3, help="Spatial averaging cube of the XDoppler estimator")
+    velocity.add_argument(
+        "--mode", default="ideal-15", choices=["ideal-15", "bs100bw", "bs100bw-aa", "bs100bw-aa-retimed"]
+    )
+    velocity.add_argument("--no-tissue", action="store_true", help="Ignore the tissue in the recording")
+    velocity.add_argument("--step-mm", type=float, default=0.05, help="Voxel size of the imaging grid")
     score = sub.add_parser("score", help="Beamform the cached RF in every acquisition mode and score every method")
     score.add_argument(
         "--work-dir", type=Path, nargs="+", default=[DEFAULT_DIR], help="Several recordings (seeds) give mean and std"
@@ -127,6 +140,24 @@ def main(argv=None):
     from rich.console import Console
 
     from validation.spinning_ball import analysis as spinning_ball
+
+    if args.command == "velocity":
+        if args.window < 1 or args.clutter_rank < 0 or args.step_mm <= 0:
+            parser.error("The window and voxel size must be positive and the clutter rank non-negative")
+        recording = spinning_ball.load(args.work_dir / args.rf)
+        if args.no_tissue:
+            recording = dataclasses.replace(recording, tissue=None, tissue_rc=None, tissue_cr=None)
+        snr_db = args.snr_db if args.snr_db > 0 else None
+        result = spinning_ball.velocity_estimators(
+            recording,
+            mode=args.mode,
+            snr_db=snr_db,
+            clutter_rank=args.clutter_rank,
+            window=args.window,
+            step=args.step_mm * 1e-3,
+        )
+        spinning_ball.render_estimators(Console(), recording, snr_db, args.clutter_rank, result)
+        return result
 
     recordings = []
     for work_dir in args.work_dir:
