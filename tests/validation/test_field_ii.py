@@ -82,3 +82,45 @@ def test_kasai_recovers_the_axial_velocity(field_ii, velocity):
     phase = -4 * np.pi * 15e6 * velocity / (field_ii.SOUND_SPEED * prf)
     iq = np.exp(1j * phase * np.arange(16))[None, :] * np.ones((3, 1))
     np.testing.assert_allclose(field_ii.kasai_axial_velocity(iq, prf), velocity, atol=1e-9)
+
+
+def test_retiming_evaluates_a_bandlimited_signal_earlier(field_ii):
+    n = np.arange(256)
+    signal = np.sin(2 * np.pi * 0.11 * n) + 0.5 * np.cos(2 * np.pi * 0.23 * n + 0.4)
+    for delay in (0.0, 0.25, 0.7):
+        shifted = field_ii.retime(signal[:, None], delay)[:, 0]
+        expected = np.sin(2 * np.pi * 0.11 * (n - delay)) + 0.5 * np.cos(2 * np.pi * 0.23 * (n - delay) + 0.4)
+        np.testing.assert_allclose(shifted[16:-16], expected[16:-16], atol=6e-3)  # About 0.5% for 16 taps.
+
+
+def test_retimed_direct_sampling_recovers_the_envelope_of_a_chirp(field_ii):
+    rate, start = field_ii.RF_RATE_HZ, 8e-6
+    t = start + np.arange(480) / rate
+    rng = np.random.default_rng(0)
+    # A bandlimited complex envelope that changes quickly enough for the quarter-period lag to matter.
+    spectrum = np.zeros(120, complex)
+    spectrum[:14] = rng.normal(size=14) + 1j * rng.normal(size=14)
+    spectrum[-14:] = rng.normal(size=14) + 1j * rng.normal(size=14)
+    baseband = np.fft.ifft(spectrum, 120)
+    baseband = np.interp(np.arange(480) / 4, np.arange(120), baseband.real) + 1j * np.interp(
+        np.arange(480) / 4, np.arange(120), baseband.imag
+    )
+    rf = np.real(baseband * np.exp(2j * np.pi * 15e6 * t)).astype(np.float32)[:, None]
+    ideal, _ = field_ii.iq_from_rf(rf, start, "ideal-15")
+    plain, _ = field_ii.iq_from_rf(rf, start, "bs100bw")
+    retimed, _ = field_ii.iq_from_rf(rf, start, "bs100bw-retimed")
+    middle = slice(10, -10)
+    error = lambda a: np.linalg.norm((a - ideal)[middle]) / np.linalg.norm(ideal[middle])  # noqa: E731
+    assert error(retimed) < error(plain)
+
+
+def test_anti_alias_keeps_the_sampled_band_and_removes_what_would_fold(field_ii):
+    n = np.arange(2000)
+    rate = field_ii.RF_RATE_HZ
+    inside = np.sin(2 * np.pi * 15e6 * n / rate)
+    outside = np.sin(2 * np.pi * 2e6 * n / rate) + np.sin(2 * np.pi * 27e6 * n / rate)
+    filtered = field_ii.anti_alias((inside + outside).astype(np.float32)[:, None])[:, 0]
+    middle = slice(200, -200)
+    assert np.std(filtered[middle] - inside[middle]) < 0.05
+    with pytest.raises(ValueError, match="mode"):
+        field_ii.iq_from_rf(np.zeros((8, 1), np.float32), 0.0, "bs100bw-bogus")

@@ -6,10 +6,12 @@ instead output `I` and `Q` from two successive RF samples taken at four times th
 Q is acquired a quarter carrier period after I (direct quadrature sampling; see the
 Verasonics Programming Manual on the sample modes). Pairing them as `I - jQ` assumes the
 envelope changes slowly over that quarter period. The error grows with the envelope's
-bandwidth, so it is small near the carrier and larger at the edges of a wide band. In a
-power Doppler simulation with an 80 % bandwidth pulse it changed the absolute map by about
-15 % and the relative activation by well under 1 % (median); that figure is from simulation,
-not from recorded data, and nothing here corrects for it.
+bandwidth, so it is small near the carrier and larger at the edges of a wide band. On the independent Field II
+spinning-ball simulation (``validation/spinning_ball``) with the RF bandlimited to the sampled band, pairing the samples
+this way left the velocity untouched but changed the frame-reduced maps by 3.5% (OPW) to 10% (DMAS) and lowered the
+contrast by up to 0.9 dB, against true demodulation; a 16-tap fractional delay on Q brought the maps within 0.5-1.6%.
+Nothing here corrects for it. Without that bandlimiting, direct sampling also folds in energy outside the sampled band,
+which cost 3-5 dB of contrast in the same test.
 """
 
 from __future__ import annotations

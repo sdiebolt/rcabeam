@@ -4,6 +4,7 @@ Run it as ``python -m validation.spinning_ball {simulate,add-tissue,score}``.
 """
 
 import argparse
+import dataclasses
 from pathlib import Path
 
 DEFAULT_DIR = Path.home() / ".cache" / "rcabeam" / "spinning_ball"
@@ -57,8 +58,12 @@ def main(argv=None):
         help="Temporal components removed (default: 2 with tissue, else 0); several give a sweep",
     )
     score.add_argument(
-        "--modes", nargs="+", default=["ideal-15", "bs100bw"], choices=["ideal-15", "ideal-30", "bs100bw"]
+        "--modes",
+        nargs="+",
+        default=["ideal-15", "bs100bw"],
+        choices=["ideal-15", "ideal-30", "bs100bw", "bs100bw-retimed", "bs100bw-aa", "bs100bw-aa-retimed"],
     )
+    score.add_argument("--no-tissue", action="store_true", help="Ignore the tissue in the recording")
     score.add_argument("--output", type=Path, help="Save the maps as .npz")
     args = parser.parse_args(argv)
 
@@ -119,6 +124,8 @@ def main(argv=None):
     from validation.spinning_ball import analysis as spinning_ball
 
     recording = spinning_ball.load(args.work_dir / args.rf)
+    if args.no_tissue:
+        recording = dataclasses.replace(recording, tissue=None, tissue_rc=None, tissue_cr=None)
     snr_db = args.snr_db if args.snr_db > 0 else None
     console = Console()
     if args.clutter_rank and len(args.clutter_rank) > 1:

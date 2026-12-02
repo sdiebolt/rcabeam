@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.io import loadmat, savemat
-from scipy.signal import hilbert, resample_poly
+from scipy.signal import fftconvolve, firwin, hilbert, resample_poly
 
 from support import probe
 
@@ -383,18 +383,51 @@ def assemble_tissue(tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, sc
     return tuple(rf)
 
 
+def retime(q, delay, taps=16, beta=6.0):
+    """Evaluate the sampled signal ``q`` (along its first axis) ``delay`` samples earlier: ``y[n] = q(n - delay)``.
+
+    A Kaiser-windowed sinc with ``taps`` taps; samples beyond either end repeat the nearest one.
+    """
+    offsets = np.arange(taps) - (taps // 2 - 1)  # Tap j reads q[n + offsets[j]].
+    x = -offsets - delay  # Distance of each tap from the point being evaluated.
+    window = np.i0(beta * np.sqrt(np.clip(1 - (x / (taps / 2)) ** 2, 0, None))) / np.i0(beta)
+    weights = np.sinc(x) * window
+    weights /= weights.sum()
+    padded = np.pad(q, [(taps // 2 - 1, taps // 2)] + [(0, 0)] * (q.ndim - 1), mode="edge")
+    return sum(w * padded[j : j + len(q)] for j, w in enumerate(weights))
+
+
+def anti_alias(rf, taps=101):
+    """Bandpass the RF to the 15 MS/s complex band around the carrier (7.5 to 22.5 MHz) with a zero-phase FIR.
+
+    The Vantage filters before it decimates; without this, energy outside that band folds into direct sampling.
+    """
+    h = firwin(
+        taps, [0.5 * probe.CENTER_HZ, 1.5 * probe.CENTER_HZ], pass_zero=False, fs=RF_RATE_HZ, window=("kaiser", 8.0)
+    )
+    return fftconvolve(rf, h.reshape(-1, *([1] * (rf.ndim - 1))), mode="same", axes=0).astype(rf.dtype)
+
+
 def iq_from_rf(rf, t_start, mode):
     """IQ data a Verasonics sampling mode would deliver, from RF sampled at 4 x f0.
 
     ``bs100bw`` is direct quadrature sampling: I and Q are two successive RF samples, so Q is taken a quarter
-    carrier period after I. ``ideal-15`` and ``ideal-30`` demodulate by mixing and lowpass filtering, so I and Q
-    are simultaneous, at 15 and 30 MS/s.
+    carrier period after I. The suffix ``-aa`` first bandpasses the RF to the sampled band, as the hardware filter does,
+    and ``-retimed`` moves Q onto the I instants with a fractional-delay filter (a quarter sample), which rcabeam does
+    not do. ``ideal-15`` and ``ideal-30`` demodulate by mixing and lowpass filtering, so
+    I and Q are simultaneous, at 15 and 30 MS/s.
     """
     f0 = probe.CENTER_HZ
-    if mode == "bs100bw":
+    if mode.startswith("bs100bw"):
+        flags = set(mode.split("-")[1:])
+        if not flags <= {"aa", "retimed"}:
+            raise ValueError(f"Unknown acquisition mode {mode!r}")
+        if "aa" in flags:
+            rf = anti_alias(rf)
         usable = rf.shape[0] // 4 * 4
         blocks = rf[:usable].reshape(usable // 4, 4, *rf.shape[1:])
-        return (blocks[:, 0] - 1j * blocks[:, 1]).astype(np.complex64), f0
+        q = retime(blocks[:, 1].astype(np.float64), 0.25) if "retimed" in flags else blocks[:, 1]
+        return (blocks[:, 0] - 1j * q).astype(np.complex64), f0
     decimation = {"ideal-15": 4, "ideal-30": 2}.get(mode)
     if decimation is None:
         raise ValueError(f"Unknown acquisition mode {mode!r}")
