@@ -14,6 +14,7 @@ uv run --no-sync python -m validation.spinning_ball add-tissue --density 1500 --
 uv run --no-sync python -m validation.spinning_ball score                  # Every method, every acquisition mode.
 uv run --no-sync python -m validation.spinning_ball score --rf rf_moving.npz --clutter-rank 1 2 3 4 6 8   # Rank sweep.
 uv run --no-sync python -m validation.spinning_ball velocity --clutter-rank 4   # Kasai against the XDoppler velocity estimator.
+uv run --no-sync python -m validation.spinning_ball velocity --clutter-rank 4 --dmas --step-mm 0.1   # Also the DMAS-style prototype.
 ```
 
 `score` beamforms the cached RF with each method and scores it against the true ball:
@@ -25,7 +26,9 @@ uv run --no-sync python -m validation.spinning_ball velocity --clutter-rank 4   
   map is brought to an amplitude scale first, using the exponent measured by doubling the RF.
 - **Velocity estimators:** `velocity` emulates the sequence of Leroy et al. (Ultrasonics 166, 2026) from the same recording, with
   RC from the even frames and CR from the odd ones (a volume period of two frames), filters each aperture on its own and compares Kasai on
-  the OPW sum with the paper's XDoppler estimator (`rcabeam.velocity`), and with Kasai on every frame as a reference.
+  the OPW sum with the paper's XDoppler estimator (`rcabeam.velocity`), and with Kasai on every frame as a reference. The estimator also
+  runs on RC-FMAS sub-volumes and, with `--dmas`, on a prototype that compresses each channel's angle-summed signal with the signed
+  square root and sums over channels (a DMAS-style sub-volume that keeps the phase), with and without DMAS-CCF-ACF's real weights.
 - **Clutter filter:** with tissue present the channel data are filtered with a joint SVD across frames before beamforming
   (`--clutter-rank`, two components by default). Without it the tissue, about 43 dB above the ball, hides the ball.
   Several ranks give a sweep: velocity error, the share of the ball's power kept, and the contrast and Dice of each method.
