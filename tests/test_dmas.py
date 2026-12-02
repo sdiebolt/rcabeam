@@ -35,6 +35,20 @@ def test_dmas_core_shapes_and_finiteness() -> None:
         assert np.all(np.isfinite(arr))
 
 
+def test_ccf_is_the_coherence_factor_without_the_dmas_diagonal() -> None:
+    """The CCF is the coherence factor of the signed roots minus 1/N, clipped at zero."""
+    rng = np.random.default_rng(9)
+    shape = (6, 2, 8)
+    s_rc, s_cr = (rng.standard_normal(shape) + 1j * rng.standard_normal(shape) for _ in range(2))
+    s_rc = s_rc + 3  # Partially coherent channels, so that the clipping and the main lobe are both exercised.
+    a = rng.standard_normal((6, 2, 4)) + 1j * rng.standard_normal((6, 2, 4))
+    _, w_ccf, _ = dmas_ccf_acf_core(s_rc, s_cr, a, a)
+    st = signed_sqrt(np.concatenate([s_rc, s_cr], axis=-1))
+    n = st.shape[-1]
+    coherence_factor = np.abs(st.sum(axis=-1)) ** 2 / (n * np.sum(np.abs(st) ** 2, axis=-1))
+    np.testing.assert_allclose(w_ccf, np.maximum(coherence_factor - 1 / n, 0), rtol=1e-6, atol=1e-12)
+
+
 def test_dmas_scalar_and_single_channel() -> None:
     """Single-channel and single-voxel reference outputs remain finite arrays."""
     np.testing.assert_array_equal(dmas_bruteforce(np.ones((3, 1), np.complex64)), np.zeros(3))
