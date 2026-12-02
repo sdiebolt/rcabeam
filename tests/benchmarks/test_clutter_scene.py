@@ -57,9 +57,9 @@ def test_shared_rc_cr_model_and_independent_numpy_das(clutter):
         )
         np.testing.assert_array_equal(spatial[..., target], independent)
         for frame in (0, 3, 7):
-            actual = delay_rca_channels(data[..., frame], scene.angles, 2e-6, axes, scene.geom, label, use_cuda=False)
+            actual = delay_rca_channels(data[..., frame], scene.angles, 2e-6, axes, scene.geom, label, use_cuda=False)  # ty: ignore[invalid-argument-type]
             expected = sum(
-                delay_rca_channels(spatial[..., point], scene.angles, 2e-6, axes, scene.geom, label, use_cuda=False)
+                delay_rca_channels(spatial[..., point], scene.angles, 2e-6, axes, scene.geom, label, use_cuda=False)  # ty: ignore[invalid-argument-type]
                 * scene.temporal[point, frame]
                 for point in range(target, len(scene.points))
             )

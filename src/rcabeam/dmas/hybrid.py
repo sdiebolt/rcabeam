@@ -277,6 +277,11 @@ class HybridDmasWorkspace:
         rc, cr : cupy.ndarray
             Complex64 channel ensembles with the workspace's `channel_shape`.
 
+        Returns
+        -------
+        cupy.ndarray
+            Frame-mean response with shape `(nx, nz, ny)`.
+
         Raises
         ------
         ValueError

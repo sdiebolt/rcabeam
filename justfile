@@ -38,3 +38,6 @@ validate-bti *args:
 
 compare-bti *args:
     uv run --no-sync python -m validation.bti_compare {{args}}
+
+lint:
+    uv run --no-sync prek run --all-files

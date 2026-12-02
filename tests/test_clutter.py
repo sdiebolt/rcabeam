@@ -114,9 +114,9 @@ def test_invalid_rank_bounds(start, stop):
 
 def test_unknown_solver():
     with pytest.raises(ValueError, match="Method"):
-        temporal_basis(np.ones((2, 4), complex), method="unknown")
+        temporal_basis(np.ones((2, 4), complex), method="unknown")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="Method"):
-        svd_clutter_filter(np.ones((2, 4), complex), rank_start=0, method="unknown")
+        svd_clutter_filter(np.ones((2, 4), complex), rank_start=0, method="unknown")  # ty: ignore[invalid-argument-type]
 
 
 def test_gram_overflow_is_not_silently_returned():
@@ -165,7 +165,7 @@ def test_fast_time_window_keeps_the_echoes_of_the_volume(config):
 
 def test_fast_time_window_rejects_an_unknown_configuration():
     with pytest.raises(ValueError, match="config"):
-        fast_time_window(GRID, GEOM, ANGLES, 4e-6, 400, "XX")
+        fast_time_window(GRID, GEOM, ANGLES, 4e-6, 400, "XX")  # ty: ignore[invalid-argument-type]
 
 
 def test_window_keeps_echoes_outside_the_volume_from_setting_the_cutoff():

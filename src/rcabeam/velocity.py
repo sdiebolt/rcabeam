@@ -28,6 +28,13 @@ def nyquist_velocity(volume_period: float, f0: float, *, estimator: str = "kasai
         Center frequency in Hz.
     estimator
         `kasai` (c / 4 f0 T) or `xdoppler` (c / 2 f0 T: each of its two lags covers half the volume period).
+    c
+        Speed of sound in m/s.
+
+    Returns
+    -------
+    float
+        Nyquist velocity in m/s.
     """
     if estimator not in ("kasai", "xdoppler"):
         raise ValueError("estimator must be 'kasai' or 'xdoppler'")
@@ -72,6 +79,11 @@ def kasai_velocity(
         Center frequency in Hz.
     c
         Speed of sound in m/s.
+
+    Returns
+    -------
+    np.ndarray
+        Axial velocity in m/s, shaped `(...)`.
     """
     iq = np.asarray(iq)
     lag1 = np.sum(iq[..., 1:] * np.conj(iq[..., :-1]), axis=-1)
@@ -108,6 +120,11 @@ def xdoppler_velocity(
         uses 3). It applies to the leading three axes, which must be the spatial ones.
     c
         Speed of sound in m/s.
+
+    Returns
+    -------
+    np.ndarray
+        Axial velocity in m/s, shaped `(...)`.
     """
     rc, cr = np.asarray(rc), np.asarray(cr)
     if rc.shape != cr.shape or rc.shape[-1] < 2:

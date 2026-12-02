@@ -13,7 +13,23 @@ INTERPOLATION_MODES: dict[str, int] = {"nearest": 0, "linear": 1, "cubic": 2}
 
 
 def check_interpolation(interpolation: str) -> int:
-    """Return the integer code of an interpolation mode, or raise ValueError."""
+    """Return the integer code of an interpolation mode.
+
+    Parameters
+    ----------
+    interpolation
+        ``nearest``, ``linear`` or ``cubic``.
+
+    Returns
+    -------
+    int
+        The code the kernels take.
+
+    Raises
+    ------
+    ValueError
+        Unknown mode.
+    """
     if interpolation not in INTERPOLATION_MODES:
         raise ValueError(f"interpolation must be one of {sorted(INTERPOLATION_MODES)}, not {interpolation!r}")
     return INTERPOLATION_MODES[interpolation]
@@ -23,7 +39,7 @@ def check_interpolation(interpolation: str) -> int:
 class RCAGeometry:
     """Flat row-column-array geometry.
 
-    Parameters
+    Attributes
     ----------
     x_el
         X positions of column receive line elements in meters.
@@ -236,9 +252,10 @@ def delay_rca_channels(
         RCA geometry.
     config
         `RC` or `CR` acquisition.
-
     use_cuda
         Use CUDA when available.
+    interpolation
+        Fast-time interpolation. CUDA is only used for `linear`.
 
     Returns
     -------
@@ -307,6 +324,10 @@ def delay_rca_channel_data(
         RCA geometry.
     config
         `RC` or `CR` acquisition.
+    use_cuda
+        Use CUDA when available.
+    interpolation
+        Fast-time interpolation. CUDA is only used for `linear`.
 
     Returns
     -------

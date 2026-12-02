@@ -48,8 +48,8 @@ def test_workspace_reuses_buffers(storage: str, spatial: bool, frames: int) -> N
     geom = RCAGeometry(elements, elements, fs=2e6, f_demod=1e6)
     angles = np.linspace(-0.1, 0.1, 4)
     grid = (np.linspace(-0.001, 0.001, 3), np.array([0.005, 0.007]), np.linspace(-0.001, 0.003, 5))
-    expected = beamform_ensemble(rc, cr, angles, 1e-6, grid, geom, iq_storage=storage)
-    workspace = OpwWorkspace(shape, angles, 1e-6, grid, geom, iq_storage=storage, spatial_order=spatial)
+    expected = beamform_ensemble(rc, cr, angles, 1e-6, grid, geom, iq_storage=storage)  # ty: ignore[invalid-argument-type]
+    workspace = OpwWorkspace(shape, angles, 1e-6, grid, geom, iq_storage=storage, spatial_order=spatial)  # ty: ignore[invalid-argument-type]
     with pytest.raises(RuntimeError, match="Pack"):
         workspace.reconstruct()
     workspace.pack(cp.asarray(rc), cp.asarray(cr))
@@ -88,7 +88,7 @@ def test_workspace_rejects_stale_packs_and_streams() -> None:
     with cp.cuda.Stream(non_blocking=True), pytest.raises(ValueError, match="default CUDA stream"):
         workspace.reconstruct()
     with pytest.raises(ValueError, match="IQ storage"):
-        OpwWorkspace(shape, axis, 0.0, grid, geom, iq_storage="invalid")
+        OpwWorkspace(shape, axis, 0.0, grid, geom, iq_storage="invalid")  # ty: ignore[invalid-argument-type]
 
 
 def test_workspace_spatial_tile_boundary() -> None:

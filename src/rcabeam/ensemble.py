@@ -84,7 +84,7 @@ def _run(
     starts = np.ascontiguousarray(np.broadcast_to(np.asarray(t_start, dtype=np.float32), (len(angles),)))
     if not all(np.isfinite(a).all() for a in (angles, starts, geom.x_el, geom.y_el)):
         raise ValueError("Geometry and sample starts must be finite")
-    from rcabeam._cuda_impl import ensemble_from_channels  # ty: ignore[unresolved-import]
+    from rcabeam._cuda_impl import ensemble_from_channels
 
     scan = _scan_coords(grid)
     nv, nt = len(scan), rc.shape[-1]
@@ -298,10 +298,30 @@ def beamform_apertures(
 ) -> tuple[NDArray[np.complex64], NDArray[np.complex64]]:
     """Return separately compounded RC and CR IQ, each shaped (nx, nz, ny, frames).
 
-    Acquisition inputs and `interpolation` follow beamform_ensemble. `method` selects how each aperture compounds its
-    angles: the linear sum of `opw`, or `rc_fmas`, which takes the signed square root of each angle's channel sum first
-    (it keeps the phase, so the apertures still carry the Doppler shift). Filter the linear ensembles before computing
-    abs(mean(rc_filtered * conj(cr_filtered), axis=-1)).
+    Filter the linear ensembles before computing abs(mean(rc_filtered * conj(cr_filtered), axis=-1)).
+
+    Parameters
+    ----------
+    rc, cr
+        Channel IQ ensembles, as in `beamform_ensemble`.
+    angles
+        Plane-wave steering angles in radians.
+    t_start
+        First sample time in seconds, scalar or one value per angle.
+    grid
+        Coordinate vectors `(x, z, y)` in meters.
+    geom
+        RCA geometry.
+    method
+        How each aperture compounds its angles: the linear sum of `opw`, or `rc_fmas`, which takes the signed square
+        root of each angle's channel sum first (it keeps the phase, so the apertures still carry the Doppler shift).
+    interpolation
+        Fast-time interpolation, as in `beamform_ensemble`.
+
+    Returns
+    -------
+    rc_iq, cr_iq
+        Compounded RC and CR IQ, each shaped `(nx, nz, ny, frames)`.
     """
     if method not in ("opw", "rc_fmas"):
         raise ValueError("method must be 'opw' or 'rc_fmas'")

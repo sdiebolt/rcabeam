@@ -11,7 +11,7 @@ def _rc_fmas_bruteforce(iq: np.ndarray, rc_idx: np.ndarray, cr_idx: np.ndarray) 
     for i in rc_idx:
         for j in cr_idx:
             out = out + signed_sqrt(iq[..., i, :] * iq[..., j, :])
-    return out
+    return out  # ty: ignore[invalid-explicit-return]
 
 
 def test_signed_sqrt_handles_zero() -> None:

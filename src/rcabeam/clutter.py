@@ -61,6 +61,20 @@ def temporal_basis(iq: np.ndarray, *, method: Solver = "svd") -> tuple[np.ndarra
     complex128 accumulation mitigates but does not eliminate this limitation.
     Only roundoff-scale negative eigenvalues are clipped. These are CPU
     references, not full-volume GPU performance implementations.
+
+    Parameters
+    ----------
+    iq
+        Complex IQ with frames on the last axis.
+    method
+        ``svd`` or ``gram``.
+
+    Returns
+    -------
+    singular_values
+        Descending singular values, shape ``(T,)``.
+    basis
+        Temporal singular vectors as columns, shape ``(T, T)``.
     """
     return _basis(_matrix(iq), method)
 
@@ -93,6 +107,22 @@ def svd_clutter_filter(
     on a non-temporal axis before calling. Filtering them independently estimates
     two different projectors. Channel-domain and beamformed-domain basis
     estimation are also different filtering methods, not interchangeable results.
+
+    Parameters
+    ----------
+    iq
+        Complex IQ with frames on the last axis.
+    rank_start
+        First retained singular vector.
+    rank_stop
+        End of the retained interval, exclusive. ``None`` retains through the last.
+    method
+        ``svd`` or ``gram``.
+
+    Returns
+    -------
+    np.ndarray
+        Filtered IQ with the shape and dtype of ``iq``.
     """
     matrix = _matrix(iq)
     frames = matrix.shape[-1]

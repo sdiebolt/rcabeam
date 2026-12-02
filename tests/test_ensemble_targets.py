@@ -168,18 +168,18 @@ def test_cooperative_tails_nonlinear(frames: int, channels: int) -> None:
     fmas = signed_sqrt(ar).sum(axis=-2) * signed_sqrt(aq).sum(axis=-2)
     tolerance = {"rtol": 5e-4, "atol": 5e-4}
     actual_r, actual_q = beamform_apertures(r, q, angles, starts, grid, geom)
-    np.testing.assert_allclose(actual_r, rc_sum, **tolerance)
-    np.testing.assert_allclose(actual_q, cr_sum, **tolerance)
-    np.testing.assert_allclose(
+    np.testing.assert_allclose(actual_r, rc_sum, **tolerance)  # ty: ignore[no-matching-overload]
+    np.testing.assert_allclose(actual_q, cr_sum, **tolerance)  # ty: ignore[no-matching-overload]
+    np.testing.assert_allclose(  # ty: ignore[no-matching-overload]
         beamform_ensemble(r, q, angles, starts, grid, geom, method="xdoppler"), xdoppler, **tolerance
     )
-    np.testing.assert_allclose(beamform_ensemble(r, q, angles, starts, grid, geom, method="rc_fmas"), fmas, **tolerance)
-    np.testing.assert_allclose(
+    np.testing.assert_allclose(beamform_ensemble(r, q, angles, starts, grid, geom, method="rc_fmas"), fmas, **tolerance)  # ty: ignore[no-matching-overload]
+    np.testing.assert_allclose(  # ty: ignore[no-matching-overload]
         ensemble_pd_from_channels(r, q, angles, starts, grid, geom, method="xdoppler"),
         np.abs(xdoppler.mean(axis=-1)),
         **tolerance,
     )
-    np.testing.assert_allclose(
+    np.testing.assert_allclose(  # ty: ignore[no-matching-overload]
         ensemble_pd_from_channels(r, q, angles, starts, grid, geom, method="rc_fmas"),
         np.mean(np.abs(fmas) ** 2, axis=-1),
         **tolerance,

@@ -128,6 +128,26 @@ def temporal_basis(
     Arrays must be finite and on the current device; results stay on that device.
     Optional timings record synchronized matrix construction and decomposition
     wall seconds; basis validation/call overhead is not included in those fields.
+
+    Parameters
+    ----------
+    iq
+        Complex CuPy IQ with frames on the last axis, or a tuple of such arrays for one shared basis.
+    method
+        ``svd`` or ``gram``.
+    precision
+        Working precision of the decomposition.
+    timings
+        If given, receives the synchronized wall seconds of matrix construction and decomposition.
+    diagnostics
+        If given, receives the Gram eigenvalue diagnostics.
+
+    Returns
+    -------
+    values
+        Descending singular values.
+    basis
+        Temporal singular vectors as columns.
     """
     arrays = _inputs(iq)
     frames = arrays[0].shape[-1]
@@ -222,6 +242,22 @@ def apply_temporal_filter(iq: IQ, basis: cp.ndarray, *, rank_start: int, rank_st
     Discarding two modes uses X - (X V_c) V_c^H, not reconstruction from 198
     retained modes. Inputs remain unchanged; output shapes/dtypes are preserved.
     Roundoff/cancellation in complex64 must be checked against the SVD reference.
+
+    Parameters
+    ----------
+    iq
+        Complex CuPy IQ with frames on the last axis, or a tuple of such arrays.
+    basis
+        Temporal basis from `temporal_basis`.
+    rank_start
+        First retained singular vector.
+    rank_stop
+        End of the retained interval, exclusive. ``None`` retains through the last.
+
+    Returns
+    -------
+    cupy.ndarray or tuple of cupy.ndarray
+        Filtered IQ in the shape and dtype of the input.
     """
     arrays = _inputs(iq)
     frames = arrays[0].shape[-1]
@@ -249,6 +285,22 @@ def filtered_power(iq: cp.ndarray, basis: cp.ndarray, *, rank_start: int, rank_s
     Real/imaginary squares and accumulation use float64 to avoid power overflow
     or cancellation in float32; projection arithmetic follows the basis dtype.
     Original T is the denominator. This is not reduced-component beamforming.
+
+    Parameters
+    ----------
+    iq
+        One complex CuPy IQ array with frames on the last axis.
+    basis
+        Temporal basis from `temporal_basis`.
+    rank_start
+        First retained singular vector.
+    rank_stop
+        End of the retained interval, exclusive. ``None`` retains through the last.
+
+    Returns
+    -------
+    cupy.ndarray
+        Filtered power over the leading axes, float64.
     """
     if not isinstance(iq, cp.ndarray):
         raise ValueError("Power requires one coherent beamformed IQ array")
@@ -288,6 +340,28 @@ def svd_reference(
     Returns filtered IQ, singular values and V for benchmark diagnostics. For tall
     matrices, U overwrites the solver's input copy without a second allocation.
     Neither precision uses the complementary-projector shortcut.
+
+    Parameters
+    ----------
+    iq
+        Complex CuPy IQ with frames on the last axis, or a tuple of such arrays.
+    rank_start
+        First retained singular vector.
+    rank_stop
+        End of the retained interval, exclusive. ``None`` retains through the last.
+    timings
+        If given, receives the synchronized wall seconds of the decomposition.
+    precision
+        Working precision.
+
+    Returns
+    -------
+    filtered
+        Filtered IQ in the shape and dtype of the input.
+    values
+        Singular values.
+    basis
+        Temporal singular vectors as columns.
     """
     arrays = _inputs(iq)
     frames = arrays[0].shape[-1]
@@ -327,7 +401,26 @@ def svd_clutter_filter(
     method: Solver = "gram",
     precision: Literal["complex64", "complex128"] = "complex128",
 ) -> IQ:
-    """Direct SVD reference or optimized Gram filter; no silent precision fallback."""
+    """Direct SVD reference or optimized Gram filter; no silent precision fallback.
+
+    Parameters
+    ----------
+    iq
+        Complex CuPy IQ with frames on the last axis, or a tuple of such arrays for one shared basis.
+    rank_start
+        First retained singular vector.
+    rank_stop
+        End of the retained interval, exclusive. ``None`` retains through the last.
+    method
+        ``svd`` or ``gram``.
+    precision
+        Working precision.
+
+    Returns
+    -------
+    cupy.ndarray or tuple of cupy.ndarray
+        Filtered IQ in the shape and dtype of the input.
+    """
     if method == "svd":
         return svd_reference(iq, rank_start=rank_start, rank_stop=rank_stop, precision=precision)[0]
     arrays = _inputs(iq)

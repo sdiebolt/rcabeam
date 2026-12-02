@@ -54,7 +54,7 @@ def test_invalid_mode_is_rejected():
     iq = np.ones((8, 1, 1), np.complex64)
     grid = (np.zeros(1), np.array([4e-3]), np.zeros(1))
     with pytest.raises(ValueError, match="interpolation"):
-        delay_rca_channel_data(iq, np.zeros(1), 0.0, grid, geom, "RC", use_cuda=False, interpolation="sinc")
+        delay_rca_channel_data(iq, np.zeros(1), 0.0, grid, geom, "RC", use_cuda=False, interpolation="sinc")  # ty: ignore[invalid-argument-type]
 
 
 def _scene(frames, seed=11):
@@ -96,7 +96,7 @@ def test_opw_xdoppler_rc_fmas_and_apertures_match_reference(mode, frames):
     scale = float(np.abs(ar).max())
     tolerance = {"rtol": 2e-4, "atol": 2e-4 * scale}
     rc_sum, cr_sum = ar.sum(axis=-2), aq.sum(axis=-2)
-    np.testing.assert_allclose(
+    np.testing.assert_allclose(  # ty: ignore[no-matching-overload]
         beamform_ensemble(r, q, angles, starts, grid, geom, interpolation=mode), rc_sum + cr_sum, **tolerance
     )
     np.testing.assert_allclose(
@@ -113,8 +113,8 @@ def test_opw_xdoppler_rc_fmas_and_apertures_match_reference(mode, frames):
         atol=2e-3 * float(np.abs(fmas).max()),
     )
     actual_r, actual_q = beamform_apertures(r, q, angles, starts, grid, geom, interpolation=mode)
-    np.testing.assert_allclose(actual_r, rc_sum, **tolerance)
-    np.testing.assert_allclose(actual_q, cr_sum, **tolerance)
+    np.testing.assert_allclose(actual_r, rc_sum, **tolerance)  # ty: ignore[no-matching-overload]
+    np.testing.assert_allclose(actual_q, cr_sum, **tolerance)  # ty: ignore[no-matching-overload]
     np.testing.assert_allclose(
         ensemble_pd_from_channels(r, q, angles, starts, grid, geom, interpolation=mode),
         np.mean(np.abs(rc_sum + cr_sum) ** 2, axis=-1),
@@ -191,7 +191,7 @@ def test_workspace_uses_the_requested_mode():
             atol=1e-4,
         )
     with pytest.raises(ValueError, match="interpolation"):
-        OpwWorkspace(r.shape, angles, starts, grid, geom, interpolation="sinc")
+        OpwWorkspace(r.shape, angles, starts, grid, geom, interpolation="sinc")  # ty: ignore[invalid-argument-type]
 
 
 @pytest.mark.cuda_extension
@@ -224,4 +224,4 @@ def test_aperture_method_is_validated():
 
     r, q, angles, starts, grid, geom = _scene(2)
     with pytest.raises(ValueError, match="method"):
-        beamform_apertures(r, q, angles, starts, grid, geom, method="dmas")
+        beamform_apertures(r, q, angles, starts, grid, geom, method="dmas")  # ty: ignore[invalid-argument-type]

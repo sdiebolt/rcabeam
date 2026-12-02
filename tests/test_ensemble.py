@@ -43,12 +43,12 @@ def test_batched_methods(frames: int, fnumber: float | None) -> None:
     np.testing.assert_allclose(q, iq[..., qi, :].sum(axis=-2), rtol=5e-4, atol=5e-4)
     for method, expected in signals.items():
         metrics: EnsembleTiming = {"raw_upload_seconds": -1.0}
-        actual = beamform_ensemble(rc, cr, angles, starts, grid, geom, method=method, timings=metrics)
+        actual = beamform_ensemble(rc, cr, angles, starts, grid, geom, method=method, timings=metrics)  # ty: ignore[invalid-argument-type]
         assert np.isfinite(metrics["raw_upload_seconds"]) and metrics["raw_upload_seconds"] > 0
         np.testing.assert_allclose(actual, expected, rtol=5e-4, atol=5e-4)
         power = np.abs(expected.mean(axis=-1)) if method == "xdoppler" else np.mean(np.abs(expected) ** 2, axis=-1)
         np.testing.assert_allclose(
-            ensemble_pd_from_channels(rc, cr, angles, starts, grid, geom, method=method, timings=metrics),
+            ensemble_pd_from_channels(rc, cr, angles, starts, grid, geom, method=method, timings=metrics),  # ty: ignore[invalid-argument-type]
             power,
             rtol=5e-4,
             atol=5e-4,
@@ -80,4 +80,4 @@ def test_invalid_ensemble() -> None:
     with pytest.raises(ValueError, match="nonempty"):
         ensemble_pd_from_channels(rc, rc, np.zeros(2), 0, grid, geom)
     with pytest.raises(ValueError, match="complex signal"):
-        beamform_ensemble(rc, rc, np.zeros(2), 0, grid, geom, method="dmas")
+        beamform_ensemble(rc, rc, np.zeros(2), 0, grid, geom, method="dmas")  # ty: ignore[invalid-argument-type]

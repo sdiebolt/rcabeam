@@ -105,7 +105,7 @@ def test_affine_iq_on_depth_knots():
     frames = []
     for t in range(35):
         r, q = (
-            _delay_numpy(data[..., t], angles, 2e-6, grid, geom, cfg, channels_out=True)
+            _delay_numpy(data[..., t], angles, 2e-6, grid, geom, cfg, channels_out=True)  # ty: ignore[not-subscriptable]
             for cfg, data in zip(("RC", "CR"), raw, strict=True)
         )
         dm, ccf, acf = dmas_ccf_acf_core(r[0], q[0], r[1], q[1], ccf_norm=r[2] + q[2])
