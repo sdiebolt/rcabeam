@@ -12,7 +12,7 @@ from rcabeam.sim import Interpolation, RCAGeometry, _scan_coords, check_interpol
 
 Method = Literal["opw", "xdoppler", "rc_fmas", "dmas", "dmas_hybrid", "st_sw"]
 IQStorage = Literal["float32", "float16"]
-_METHODS = {"opw": 0, "xdoppler": 1, "rc_fmas": 2, "dmas": 3, "st_sw": 4, "apertures": 5}
+_METHODS = {"opw": 0, "xdoppler": 1, "rc_fmas": 2, "dmas": 3, "st_sw": 4, "apertures": 5, "apertures_fmas": 6}
 
 
 class EnsembleTiming(TypedDict):
@@ -56,7 +56,7 @@ def _run(
     t_start: float | NDArray[np.floating],
     grid: tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]],
     geom: RCAGeometry,
-    method: Method | Literal["apertures"],
+    method: Method | Literal["apertures", "apertures_fmas"],
     k: int,
     return_signal: bool,
     timings: EnsembleTiming | None,
@@ -64,7 +64,7 @@ def _run(
     interpolation: Interpolation,
 ) -> tuple[NDArray[np.float32], NDArray[np.complex64]]:
     """Validate ensemble inputs and execute the frame-batched CUDA binding."""
-    if method not in _METHODS or (method == "apertures" and not return_signal):
+    if method not in _METHODS or (method in ("apertures", "apertures_fmas") and not return_signal):
         raise ValueError(f"Unknown method: {method}")
     interpolation_code = check_interpolation(interpolation)
     if iq_storage not in ("float32", "float16") or (iq_storage == "float16" and method != "opw"):
@@ -95,7 +95,7 @@ def _run(
         scan = np.ascontiguousarray(scan[order])
     pd = np.empty((nv, 2), dtype=np.float32)
     weights = np.empty(nv if method == "st_sw" else 0, dtype=np.float32)
-    planes = 2 if method == "apertures" else 1
+    planes = 2 if method in ("apertures", "apertures_fmas") else 1
     signal = np.empty((nv * planes if return_signal else 0, nt), dtype=np.complex64)
     raw_upload_seconds = ensemble_from_channels(
         np.ascontiguousarray(rc, dtype=np.complex64),
@@ -120,7 +120,7 @@ def _run(
     if timings is not None:
         timings["raw_upload_seconds"] = raw_upload_seconds
     if return_signal:
-        signal_shape = (*shape, 2, nt) if method == "apertures" else (*shape, nt)
+        signal_shape = (*shape, 2, nt) if method in ("apertures", "apertures_fmas") else (*shape, nt)
         return pd[:, 0].reshape(shape), signal.reshape(signal_shape)
     power = np.empty(nv, dtype=np.float32)
     if order is None:
@@ -293,12 +293,30 @@ def beamform_apertures(
     grid: tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]],
     geom: RCAGeometry,
     *,
+    method: Literal["opw", "rc_fmas"] = "opw",
     interpolation: Interpolation = "linear",
 ) -> tuple[NDArray[np.complex64], NDArray[np.complex64]]:
     """Return separately compounded RC and CR IQ, each shaped (nx, nz, ny, frames).
 
-    Acquisition inputs and `interpolation` follow beamform_ensemble. Filter these
-    linear ensembles before computing abs(mean(rc_filtered * conj(cr_filtered), axis=-1)).
+    Acquisition inputs and `interpolation` follow beamform_ensemble. `method` selects how each aperture compounds its
+    angles: the linear sum of `opw`, or `rc_fmas`, which takes the signed square root of each angle's channel sum first
+    (it keeps the phase, so the apertures still carry the Doppler shift). Filter the linear ensembles before computing
+    abs(mean(rc_filtered * conj(cr_filtered), axis=-1)).
     """
-    _, iq = _run(rc, cr, angles, t_start, grid, geom, "apertures", 2, True, None, "float32", interpolation)
+    if method not in ("opw", "rc_fmas"):
+        raise ValueError("method must be 'opw' or 'rc_fmas'")
+    _, iq = _run(
+        rc,
+        cr,
+        angles,
+        t_start,
+        grid,
+        geom,
+        "apertures" if method == "opw" else "apertures_fmas",
+        2,
+        True,
+        None,
+        "float32",
+        interpolation,
+    )
     return iq[..., 0, :], iq[..., 1, :]

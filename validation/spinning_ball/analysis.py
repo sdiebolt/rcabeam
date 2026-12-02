@@ -350,14 +350,19 @@ def velocity_estimators(
         "XDoppler": xdoppler_velocity(rc_vol, cr_vol, period, f0, window=1),
         f"XDoppler, {window}x{window}x{window} average": xdoppler_velocity(rc_vol, cr_vol, period, f0, window=window),
     }
+    fmas_rc, fmas_cr = beamform_apertures(iq_rc, iq_cr, angles, start, grid, _geometry(rate), method="rc_fmas")
+    estimates[f"XDoppler on RC-FMAS, {window}x{window}x{window} average"] = xdoppler_velocity(
+        fmas_rc, fmas_cr, period, f0, window=window
+    )
     full_rc, full_cr, rate = acquire(rc, cr, t_start, mode, full_rate_rank)
     full = beamform_ensemble(full_rc, full_cr, angles, start, grid, _geometry(rate))
     estimates["Kasai on OPW, every frame"] = kasai_velocity(full, 1.0 / sequence.prf_hz, f0)
     scores = {name: _estimator_scores(v, truth, inside, limit) for name, v in estimates.items()}
-    for name, estimator in zip(scores, ("kasai", "xdoppler", "xdoppler", "kasai"), strict=True):
+    for name in scores:
+        every_frame = name.endswith("every frame")
+        estimator = "kasai" if name.startswith("Kasai") else "xdoppler"
         scores[name]["nyquist_mm_s"] = (
-            nyquist_velocity(1.0 / sequence.prf_hz if name.endswith("every frame") else period, f0, estimator=estimator)
-            * 1e3
+            nyquist_velocity(1.0 / sequence.prf_hz if every_frame else period, f0, estimator=estimator) * 1e3
         )
     return scores, limit
 
