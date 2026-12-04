@@ -24,8 +24,11 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --no-install-project --extra gpu --extra matrix
 
-      - name: Run all pre-commit hooks
+      # The ty hook runs through `uv run`, which would build the project, so ty gets its own step below.
+      - name: Run the pre-commit hooks
         run: uv run --no-sync prek run --all-files
+        env:
+          SKIP: ty
 
       - name: Type check
         run: uv run --no-sync ty check
