@@ -34,7 +34,7 @@ def main(argv=None):
         "--interpolation",
         choices=("nearest", "linear", "cubic"),
         default="linear",
-        help="fast-time interpolation; OPW and hybrid DMAS always use linear (default: linear)",
+        help="fast-time interpolation; hybrid DMAS always uses linear (default: linear)",
     )
     parser.add_argument(
         "--sampling-mode",

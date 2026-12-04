@@ -21,12 +21,19 @@ from support.scene import hybrid_dmas, native_maps, target_voxels
 FAMILIES = ("pipeline", "xdoppler-rc-fmas", "st-sw", "dmas")
 
 
-def _opw(raw, scene, bus, repeat, rank_start, rank_stop):
+def _opw(raw, scene, bus, repeat, rank_start, rank_stop, interpolation):
     """OPW through `benchmarks.clutter_pipeline`, which also times its stages."""
     trials = []
     for _ in range(repeat + 1):
         trial = timed_filtered_opw(
-            raw, scene, bus, domain="channel", variant="svd64", rank_start=rank_start, rank_stop=rank_stop
+            raw,
+            scene,
+            bus,
+            domain="channel",
+            variant="svd64",
+            rank_start=rank_start,
+            rank_stop=rank_stop,
+            interpolation=interpolation,
         )
         if failed(trial):
             return trial
@@ -102,7 +109,7 @@ def run(
     sampling_mode : str
         Verasonics IQ sampling mode.
     interpolation : str
-        Fast-time interpolation; OPW and hybrid DMAS always use linear.
+        Fast-time interpolation; hybrid DMAS always uses linear.
     frame_chunk : int
         Frames per hybrid DMAS batch.
 
@@ -122,7 +129,11 @@ def run(
         "rank_stop": rank_stop,
     }
     if family == "pipeline":
-        return report | _opw(raw, scene, bus, repeat, rank_start, rank_stop)
+        return (
+            report
+            | {"interpolation": interpolation}
+            | _opw(raw, scene, bus, repeat, rank_start, rank_stop, interpolation)
+        )
     methods = _methods(family, scene, interpolation, frame_chunk)
     warm, results = {}, {name: {"trials_ms": [], "stages_ms": {"upload_ms": [], "filter_ms": []}} for name in methods}
     order, rng = list(methods), Random(42)

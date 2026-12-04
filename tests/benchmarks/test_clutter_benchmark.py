@@ -98,7 +98,7 @@ def test_memory_skip_without_fallback(monkeypatch):
     cp = pytest.importorskip("cupy")
     calls = []
 
-    def run(raw, scene, *, domain, variant, rank_start, rank_stop):
+    def run(raw, scene, *, domain, variant, rank_start, rank_stop, interpolation):
         calls.append((domain, variant))
         if variant == "svd128":
             raise cp.cuda.memory.OutOfMemoryError(1, 1)
@@ -119,7 +119,7 @@ def test_memory_skip_without_fallback(monkeypatch):
 def test_complex64_precision_loss_is_reported_without_fallback(monkeypatch, outcome, variant64):
     calls = []
 
-    def run(raw, scene, *, domain, variant, rank_start, rank_stop):
+    def run(raw, scene, *, domain, variant, rank_start, rank_stop, interpolation):
         calls.append(variant)
         if variant == variant64 and outcome == "numerical":
             raise np.linalg.LinAlgError("Numerical decomposition failure")

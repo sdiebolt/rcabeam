@@ -132,3 +132,27 @@ def test_real_gpu_all_suites(monkeypatch, tmp_path):
     for method in ("xdoppler", "rc_fmas"):
         timings = suites["xdoppler-rc-fmas"]["methods"][method]["trials_ms"]
         assert len(timings) == 1 and timings[0] > 0
+
+
+def test_pipeline_beamforms_with_the_requested_interpolation(monkeypatch):
+    pytest.importorskip("cupy")
+    pytest.importorskip("rcabeam._cuda_impl")
+    from benchmarks import clutter_pipeline, families
+
+    monkeypatch.setattr(clutter_pipeline, "monitor_gpu", lambda bus: nullcontext([]))
+    with patch.object(clutter_pipeline, "OpwWorkspace", wraps=clutter_pipeline.OpwWorkspace) as workspace:
+        suite = families.run(
+            family="pipeline",
+            grid=3,
+            elements=4,
+            angles=2,
+            frames=7,
+            repeat=1,
+            rank_start=2,
+            rank_stop=None,
+            sampling_mode="BS100BW",
+            interpolation="cubic",
+            frame_chunk=4,
+        )
+    assert suite["interpolation"] == "cubic"
+    assert {call.kwargs["interpolation"] for call in workspace.call_args_list} == {"cubic"}

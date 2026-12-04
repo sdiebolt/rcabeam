@@ -30,6 +30,7 @@ def _filtered_opw(
     variant,
     rank_start,
     rank_stop,
+    interpolation="linear",
 ):
     """Upload, filter, beamform and reduce to power Doppler, timing each stage.
 
@@ -86,7 +87,9 @@ def _filtered_opw(
             gpu, values, basis = filter_data(gpu, power_only=False)
             pool.free_all_blocks()
             mark("clutter_seconds")
-        workspace = OpwWorkspace(raw[0].shape, scene.angles, probe.T_START_S, scene.grid, scene.geom)
+        workspace = OpwWorkspace(
+            raw[0].shape, scene.angles, probe.T_START_S, scene.grid, scene.geom, interpolation=interpolation
+        )
         mark("workspace_seconds")
         workspace.pack(gpu[0], gpu[1])
         mark("packing_seconds")
@@ -140,7 +143,7 @@ def filtered_opw(*args, **kwargs):
     raise failure
 
 
-def timed_filtered_opw(raw, scene, bus, *, domain, variant, rank_start, rank_stop):
+def timed_filtered_opw(raw, scene, bus, *, domain, variant, rank_start, rank_stop, interpolation="linear"):
     """`filtered_opw` with GPU telemetry, or a record saying why it could not run.
 
     Parameters
@@ -157,6 +160,8 @@ def timed_filtered_opw(raw, scene, bus, *, domain, variant, rank_start, rank_sto
         One of `VARIANTS`.
     rank_start, rank_stop : int
         Kept SVD modes.
+    interpolation : {"nearest", "linear", "cubic"}, default: "linear"
+        Fast-time interpolation of the beamformer.
 
     Returns
     -------
@@ -167,7 +172,13 @@ def timed_filtered_opw(raw, scene, bus, *, domain, variant, rank_start, rank_sto
     try:
         with monitor_gpu(bus) as samples:
             result = filtered_opw(
-                raw, scene, domain=domain, variant=variant, rank_start=rank_start, rank_stop=rank_stop
+                raw,
+                scene,
+                domain=domain,
+                variant=variant,
+                rank_start=rank_start,
+                rank_stop=rank_stop,
+                interpolation=interpolation,
             )
     except cp.cuda.memory.OutOfMemoryError:
         cp.get_default_memory_pool().free_all_blocks()
