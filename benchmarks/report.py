@@ -1,14 +1,10 @@
-"""Uniform benchmark rows, environment capture, terminal rendering and report comparison.
-
-Suites keep returning their detailed diagnostics. This module turns those into
-flat ``Row`` records so every method is reported with the same columns.
-Everything here is pure Python (no GPU needed) apart from ``environment()``.
-"""
+"""Turn suite results into one row per method, then print, save and compare them. Needs no GPU."""
 
 import json
+import os
 import platform
 import subprocess
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import median
 
@@ -16,21 +12,26 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from benchmarks.common import failed
+from support.gpu_monitor import TELEMETRY_KEY
+
 SCHEMA_VERSION = 4
 # Warn when the median SM clock under load is this far below the GPU's maximum.
 CLOCK_WARNING_FRACTION = 0.85
 
-APPROXIMATION_LABELS = {
+# Display names of the methods of each suite but the OPW pipeline.
+METHOD_LABELS = {
     "xdoppler-rc-fmas": {"xdoppler": "XDoppler", "rc_fmas": "RC-FMAS"},
     "st-sw": {"conventional": "St-SW"},
     "dmas": {"conventional": "DMAS-CCF-ACF", "hybrid": "DMAS hybrid"},
 }
-APPROXIMATION_ERROR = {"dmas": "response"}
+# Suites whose methods are compared with the suite's conventional method, and on what.
+ERROR_METRIC = {"dmas": "response"}
 
 
 @dataclass
 class Row:
-    """One method's full pipeline (upload, SVD channel filter, beamforming), from repeated trials."""
+    """Timings of one method's full pipeline (upload, SVD channel filter, beamforming)."""
 
     method: str
     samples_ms: list[float]
@@ -42,16 +43,12 @@ class Row:
     reason: str | None = None
 
     @property
-    def key(self) -> str:
-        return self.method
-
-    @property
     def median_ms(self) -> float | None:
         return median(self.samples_ms) if self.samples_ms else None
 
     @property
     def compute_ms(self) -> float | None:
-        """Everything but upload and filtering: allocation, beamforming, reduction and download."""
+        """Everything but upload and filtering."""
         if self.median_ms is None:
             return None
         return max(self.median_ms - (self.upload_ms or 0.0) - (self.filter_ms or 0.0), 0.0)
@@ -62,15 +59,10 @@ def _median(values):
     return median(values) if values else None
 
 
-def _failed(method, record):
-    status = "skipped" if "skipped" in record else "failed"
-    return Row(method, [], status=status, reason=str(record.get(status)))
-
-
 def _pipeline_rows(suite):
-    """Conventional OPW from the pipeline suite."""
-    if "skipped" in suite or "failed" in suite:
-        return [_failed("OPW", suite)]
+    if failed(suite):
+        status = "skipped" if "skipped" in suite else "failed"
+        return [Row("OPW", [], status=status, reason=str(suite[status]))]
     trials = suite.get("trials", [])
     if not trials:
         return []
@@ -87,15 +79,15 @@ def _pipeline_rows(suite):
     ]
 
 
-def _approximation_rows(family, suite):
+def _method_rows(family, suite):
     rows = []
-    for name, label in APPROXIMATION_LABELS.get(family, {}).items():
+    error_name = ERROR_METRIC.get(family)
+    for name, label in METHOD_LABELS[family].items():
         record = suite.get("methods", {}).get(name)
         if not record:
             continue
         stages = record.get("stages_ms", {})
         errors = record.get("relative_l2") or {}
-        error_name = APPROXIMATION_ERROR.get(family)
         rows.append(
             Row(
                 label,
@@ -103,22 +95,32 @@ def _approximation_rows(family, suite):
                 upload_ms=_median(stages.get("upload_ms", [])),
                 filter_ms=_median(stages.get("filter_ms", [])),
                 error=errors.get(error_name) if error_name else None,
-                error_label=error_name.replace("_", " ") if error_name else None,
+                error_label=error_name,
             )
         )
     return rows
 
 
 def rows_from_suites(suites):
-    """Flatten suite diagnostics into rows; suites that are absent or unrecognised are skipped."""
+    """One row per method, conventional OPW first; unknown suites are ignored.
+
+    Parameters
+    ----------
+    suites : dict
+        Results of `benchmarks.families.run` by suite name.
+
+    Returns
+    -------
+    list of Row
+        The rows.
+    """
     rows = []
     if isinstance(suites.get("pipeline"), dict):
         rows += _pipeline_rows(suites["pipeline"])
-    for family in APPROXIMATION_LABELS:
+    for family in METHOD_LABELS:
         if isinstance(suites.get(family), dict):
-            rows += _approximation_rows(family, suites[family])
-    # Conventional OPW comes first, then the rest in suite order.
-    return sorted(rows, key=lambda row: row.method != "OPW")
+            rows += _method_rows(family, suites[family])
+    return rows
 
 
 def _nvidia_smi(*query):
@@ -145,7 +147,13 @@ def _git(*args):
 
 
 def environment():
-    """Describe the machine and software so results from different setups are not confused."""
+    """Machine and software description, so that results from different setups are not confused.
+
+    Returns
+    -------
+    dict
+        GPU, driver, CUDA, CuPy, clock and power limits, other GPU processes, TF32 settings and git state.
+    """
     env = {
         "python": platform.python_version(),
         "gpu": None,
@@ -156,11 +164,12 @@ def environment():
         "max_sm_clock_mhz": None,
         "power_limit_w": None,
         "foreign_gpu_processes": [],
+        "math_environment": {name: os.environ.get(name) for name in ("NVIDIA_TF32_OVERRIDE", "CUPY_TF32")},
         "git_commit": _git("rev-parse", "--short", "HEAD"),
         "git_dirty": bool(_git("status", "--porcelain", "--untracked-files=no")),
     }
     try:
-        import cupy as cp
+        import cupy as cp  # Optional: the report works without a GPU.
 
         props = cp.cuda.runtime.getDeviceProperties(cp.cuda.Device().id)
         env["gpu"] = props["name"].decode() if isinstance(props["name"], bytes) else str(props["name"])
@@ -175,8 +184,6 @@ def environment():
         env["driver"] = driver
         env["max_sm_clock_mhz"] = _number(clock)
         env["power_limit_w"] = _number(limit)
-    import os
-
     env["foreign_gpu_processes"] = [
         f"{Path(name.split()[0]).name} ({memory} MiB)"  # Process names can be whole command lines.
         for pid, name, memory in _nvidia_smi("--query-compute-apps=pid,process_name,used_memory")
@@ -193,13 +200,24 @@ def _number(text):
 
 
 def telemetry_summary(suites):
-    """Median SM clock, peak power and temperature over loaded samples of all trials."""
+    """Median SM clock, peak power and peak temperature over the samples with at least 50% utilization.
+
+    Parameters
+    ----------
+    suites : dict
+        Suite results; telemetry is collected wherever it is nested.
+
+    Returns
+    -------
+    dict
+        The three values, or empty without loaded samples.
+    """
     samples = []
 
     def walk(node):
         if isinstance(node, dict):
             for key, value in node.items():
-                if key.startswith("telemetry_") and isinstance(value, list):
+                if key == TELEMETRY_KEY and isinstance(value, list):
                     samples.extend(s for s in value if isinstance(s, list) and len(s) == 4)
                 else:
                     walk(value)
@@ -219,7 +237,20 @@ def telemetry_summary(suites):
 
 
 def warnings_for(env, telemetry):
-    """Reasons the numbers may not reflect the GPU's capability."""
+    """Reasons the numbers may not reflect the GPU's capability.
+
+    Parameters
+    ----------
+    env : dict
+        From `environment`.
+    telemetry : dict
+        From `telemetry_summary`.
+
+    Returns
+    -------
+    list of str
+        One sentence per warning.
+    """
     notes = []
     clock, peak = telemetry.get("median_sm_clock_mhz"), env.get("max_sm_clock_mhz")
     if clock and peak and clock < CLOCK_WARNING_FRACTION * peak:
@@ -237,7 +268,7 @@ def warnings_for(env, telemetry):
 
 
 def row_from_dict(data):
-    """Rebuild a row from its JSON form, ignoring derived fields such as ``key``."""
+    """Rebuild a row from its JSON form, ignoring unknown fields."""
     return Row(**{name: data[name] for name in Row.__dataclass_fields__ if name in data})
 
 
@@ -279,7 +310,15 @@ def _table(rows, title):
 
 
 def render(console: Console, report):
-    """Print the header, one table per workload type and the caveats."""
+    """Print the environment, the table and the notes of a report.
+
+    Parameters
+    ----------
+    console : rich.console.Console
+        Output.
+    report : dict
+        From `build_report`.
+    """
     env, workload, rows = report["environment"], report["workload"], [row_from_dict(row) for row in report["rows"]]
     gpu = env.get("gpu") or "unknown GPU"
     software = " · ".join(
@@ -327,12 +366,27 @@ def render(console: Console, report):
     targets = report["targets"]
     console.print(
         f"[dim]Target: {targets['frames']} frames per {targets['budget_ms']:.0f} ms ({targets['prf_hz']} Hz). "
-        "Synthetic scene; approximations are not validated on acquired data.[/dim]"
+        "Synthetic scene.[/dim]"
     )
 
 
 def build_report(suites, workload, targets):
-    """Assemble the strict-JSON report: suite diagnostics plus environment and uniform rows."""
+    """Report of suite results plus environment, telemetry, warnings and rows.
+
+    Parameters
+    ----------
+    suites : dict
+        Results by suite name.
+    workload : dict
+        Workload description.
+    targets : dict
+        Real-time target: ``frames``, ``prf_hz`` and ``budget_ms``.
+
+    Returns
+    -------
+    dict
+        JSON-serializable report.
+    """
     env = environment()
     telemetry = telemetry_summary(suites)
     return {
@@ -342,19 +396,34 @@ def build_report(suites, workload, targets):
         "warnings": warnings_for(env, telemetry),
         "workload": workload,
         "targets": targets,
-        "rows": [asdict(row) | {"key": row.key} for row in rows_from_suites(suites)],
+        "rows": [asdict(row) for row in rows_from_suites(suites)],
         "suites": suites,
     }
 
 
 def compare(console: Console, before, after, *, labels=("before", "after")):
-    """Print per-method timing and error changes between two reports."""
+    """Print per-method timing and error changes between two reports.
+
+    Parameters
+    ----------
+    console : rich.console.Console
+        Output.
+    before, after : dict
+        Reports from `build_report`.
+    labels : tuple of str, default: ("before", "after")
+        Names of the reports.
+
+    Raises
+    ------
+    ValueError
+        A report has another schema version.
+    """
     if before.get("schema") != SCHEMA_VERSION or after.get("schema") != SCHEMA_VERSION:
         raise ValueError(
             f"Reports must use schema {SCHEMA_VERSION}; regenerate them with this version of benchmarks.timing"
         )
-    old = {row["key"]: row for row in before["rows"]}
-    new = {row["key"]: row for row in after["rows"]}
+    old = {row["method"]: row for row in before["rows"]}
+    new = {row["method"]: row for row in after["rows"]}
     for name, report in zip(labels, (before, after), strict=True):
         env = report["environment"]
         console.print(
@@ -411,7 +480,19 @@ def compare(console: Console, before, after, *, labels=("before", "after")):
 
 
 def load(path):
+    """Read a saved report.
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        JSON file from ``--output``.
+
+    Returns
+    -------
+    dict
+        The report.
+    """
     return json.loads(Path(path).read_text())
 
 
-__all__ = ["Row", "build_report", "compare", "environment", "field", "load", "render", "rows_from_suites"]
+__all__ = ["Row", "build_report", "compare", "environment", "load", "render", "rows_from_suites"]

@@ -1,16 +1,14 @@
-"""Hybrid DMAS-CCF-ACF: half-sample delay tables with axial cubic splines.
+"""Faster approximate DMAS-CCF-ACF on the GPU.
 
-Approximates conventional DMAS-CCF-ACF. Experimental: quality on acquired data
-has not been validated.
-
-The aperture-sum marginal is beamformed on one reference elevation plane per aperture and
-extrapolated to the other elevations with the dual-stage row-column mapping of Præsius, Jørgensen
-and Jensen, "Real-Time Full-Volume Row-Column Imaging", IEEE TUFFC 72(1), 2025,
-https://doi.org/10.1109/TUFFC.2024.3509683. That mapping is
-derived for defocused emissions; for plane waves it grows less accurate away from the reference
-plane (about 0.3 wavelengths of path error at 15 MHz and ±4 mm elevation), which is part of this
-method's error. The same extrapolation applied to OPW was no faster than OPW with 20-25% blood IQ
-error on the benchmark scene, so only this DMAS use of it is kept.
+Channels are delayed through tables at half-sample steps. The per-angle sums, used
+by the ACF, are beamformed on one reference plane per aperture at the center of
+the grid, interpolated in depth with cubic splines and mapped to the other planes
+with the two-stage row-column method of Præsius, Jørgensen and Jensen,
+"Real-Time Full-Volume Row-Column Imaging", IEEE TUFFC 72(1), 2025,
+https://doi.org/10.1109/TUFFC.2024.3509683. That mapping was derived for
+diverging waves; with plane waves it loses accuracy away from the reference plane
+(about 0.3 wavelengths of path error at 15 MHz and ±4 mm), which adds to this
+method's error. Experimental: not validated on acquired data.
 """
 
 from operator import index
@@ -18,14 +16,17 @@ from pathlib import Path
 
 import cupy as cp
 import numpy as np
+from numpy.typing import NDArray
+
+from rcabeam.sim import RCAGeometry, _fnumber_arg, _starts
 
 SAMPLES_PER_WAVELENGTH = 4  # Baseband reference planes are smooth, so far fewer samples than RF suffice.
 
 
 def _plane_layout(axis):
-    """One reference plane at the centre of the axis, and each coordinate's offset from it."""
+    """Return the reference plane at the center of the axis, and each coordinate's offset from it."""
     center = np.float32((float(axis.min()) + float(axis.max())) / 2)
-    return np.array([center], np.float32), np.zeros(len(axis), np.int32), axis - center
+    return center, axis - center
 
 
 def _plan(shape, angles, t_start, grid, geom):
@@ -40,8 +41,8 @@ def _plan(shape, angles, t_start, grid, geom):
     elements = tuple(np.array(v, dtype=np.float32, copy=True) for v in (geom.x_el, geom.y_el))
     if len(angles) != shape[2] or any(len(v) != shape[1] for v in elements):
         raise ValueError("Geometry must match channel and angle dimensions")
-    starts = np.array(np.broadcast_to(np.asarray(t_start, dtype=np.float32), angles.shape), copy=True)
-    fn = -1.0 if geom.fnumber is None else geom.fnumber
+    starts = _starts(t_start, len(angles))
+    fn = _fnumber_arg(geom)
     constants = np.asarray([geom.c, geom.fs, geom.f_demod, fn], dtype=np.float32)
     if not all(np.isfinite(v).all() for v in (*axes, angles, *elements, starts, constants)):
         raise ValueError("Geometry and sampling must be finite")
@@ -52,7 +53,7 @@ def _plan(shape, angles, t_start, grid, geom):
     x, z, y = axes
     layouts = [_plane_layout(axis) for axis in (x, y)]
     slopes = np.tan(angles / 2)
-    shifts = np.concatenate([(offset[:, None] * slopes).ravel() for _, _, offset in layouts])
+    shifts = np.concatenate([(offset[:, None] * slopes).ravel() for _, offset in layouts])
     dz = np.float32(geom.c / geom.f_demod / SAMPLES_PER_WAVELENGTH)
     if not np.isfinite(dz) or dz <= 0:
         raise ValueError("Reference-depth spacing is not representable in float32")
@@ -93,15 +94,16 @@ def _pack(raw):
     return [cp.ascontiguousarray(cp.asarray(channel).transpose(1, 2, 0, 3)) for channel in raw]
 
 
-def _delay_table(kernel, packed, coefficients, first, depth, knots, step, inner):
+def _delay_table(kernel, packed, tx, first, knots, step):
+    """Delay every channel of one depth slab to ``knots`` half-sample steps, summed over angles."""
     nc, na, ns, nt = packed.shape
-    lateral = coefficients[0].shape[1]
-    entries = depth * lateral * inner * knots
+    lateral = tx.shape[1]
+    entries = lateral * nc * knots
     buf = cp.empty((entries, nt), cp.complex64)
     kernel(
         (entries, (nt + 127) // 128),
         (128,),
-        (packed, *coefficients, buf, *map(np.int32, (ns, nc, na, nt, lateral, first, knots)), np.float32(step)),
+        (packed, tx, buf, *map(np.int32, (ns, nc, na, nt, lateral, first, knots)), np.float32(step)),
     )
     return buf
 
@@ -113,15 +115,15 @@ def _plane_geometry(shape, grid, geom, angles, t_start):
     device_knots = cp.asarray(knots)
     kz, ku = _reference_wavenumbers(a, geom)
     plan = []
-    for v, u, el, (centers, _, offset) in zip((x, y), (y, x), elements, layouts[::-1], strict=True):
+    for v, u, el, (center, offset) in zip((x, y), (y, x), elements, layouts[::-1], strict=True):
         d = cp.asarray(v)[:, None, None] - cp.asarray(el)[:, None]
         r = cp.sqrt(device_knots**2 + d**2)
         excess = d**2 / ((r + device_knots) * geom.c)
         phase = 2 * np.pi * geom.f_demod * excess
         aperture = cp.ones_like(r) if geom.fnumber is None else abs(d) <= device_knots / (2 * geom.fnumber)
         prx = cp.stack((r * (geom.fs / geom.c), cp.cos(phase), cp.sin(phase), aperture), axis=-1)
-        ptx = ((knots[:, None] * np.cos(a) + centers[0] * np.sin(a)) / geom.c - starts) * geom.fs
-        dz = np.float32(geom.c / geom.f_demod / 4)
+        ptx = ((knots[:, None] * np.cos(a) + center * np.sin(a)) / geom.c - starts) * geom.fs
+        dz = np.float32(geom.c / geom.f_demod / SAMPLES_PER_WAVELENGTH)
         pos = (z[:, None, None] + offset[:, None] * slopes - knots[0]) / dz
         phase = z[:, None, None] * kz + u[:, None] * ku
         tx = np.stack((pos, np.cos(phase), np.sin(phase), np.zeros_like(pos)), axis=-1)
@@ -129,7 +131,7 @@ def _plane_geometry(shape, grid, geom, angles, t_start):
     return plan, len(knots)
 
 
-def _prepare(shape, grid, geom, angles, t_start, step, slab, mod, cubic=False):
+def _prepare(shape, grid, geom, angles, t_start, step, slab, mod):
     """Precompute geometry shared by successive ensembles on this acquisition grid."""
     x, z, y = grid
     if np.any(np.diff(z) < 0):
@@ -203,7 +205,7 @@ def _prepare(shape, grid, geom, angles, t_start, step, slab, mod, cubic=False):
             nq = counts[first // slab]
             channels = []
             for data, tx in zip(packed, anchors, strict=True):
-                channels.append(_delay_table(channel, data, (tx,), first // slab, 1, nq, step, nc))
+                channels.append(_delay_table(channel, data, tx, first // slab, nq, step))
             finish(
                 (depth * len(x) * len(y), (nt + 127) // 128),
                 (128,),
@@ -218,7 +220,7 @@ def _prepare(shape, grid, geom, angles, t_start, step, slab, mod, cubic=False):
                     out,
                     *map(np.int32, (len(x), len(z), len(y), nc, na, nt, first, nq, nk)),
                     np.float32(1 / step),
-                    np.int32(cubic),
+                    np.int32(1),  # Cubic-spline interpolation of the reference planes.
                 ),
             )
         return out
@@ -227,65 +229,72 @@ def _prepare(shape, grid, geom, angles, t_start, step, slab, mod, cubic=False):
 
 
 class HybridDmasWorkspace:
-    """Approximate DMAS-CCF-ACF response from GPU channel data.
+    """Approximate frame-mean DMAS-CCF-ACF for a fixed acquisition and grid.
 
-    Geometry-dependent tables are built once for a fixed acquisition and grid.
-    Frames are processed in chunks that bound the delay-table memory; the
-    output is the frame-mean of the real DMAS-CCF-ACF response, like
-    ``ensemble_pd_from_channels(method="dmas")``.
+    The tables are built once; the output matches
+    ``ensemble_pd_from_channels(method="dmas")`` approximately.
 
     Parameters
     ----------
-    channel_shape : tuple of int
+    channel_shape
         `(samples, channels, angles, frames)` of the RC and CR inputs.
-    angles : array_like
-        Shared RC/CR steering angles in radians.
-    t_start : float or array_like
-        Scalar or per-angle first sample time in seconds.
-    grid : tuple of array_like
+    angles
+        Steering angles in radians, shared by RC and CR.
+    t_start
+        First sample time in seconds, scalar or one value per angle.
+    grid
         Coordinate vectors `(x, z, y)` in meters; depth must be nondecreasing.
-    geom : RCAGeometry
-        Geometry and demodulation parameters.
-    frame_chunk : int, default: 128
-        Frames reconstructed per batch.
+    geom
+        RCA geometry.
+    frame_chunk
+        Frames per batch, which bounds the GPU memory of the delay tables.
 
     Raises
     ------
     ValueError
-        If `frame_chunk` is not positive or depth is decreasing.
+        `frame_chunk` is not positive, or the geometry is invalid.
     """
 
     # Half-sample delay-table step and depth-slab size, fixed by the method.
     _STEP = 0.5
     _SLAB = 16
 
-    def __init__(self, channel_shape, angles, t_start, grid, geom, *, frame_chunk=128):
+    def __init__(
+        self,
+        channel_shape: tuple[int, ...],
+        angles: NDArray[np.floating],
+        t_start: float | NDArray[np.floating],
+        grid: tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating]],
+        geom: RCAGeometry,
+        *,
+        frame_chunk: int = 128,
+    ) -> None:
         if index(frame_chunk) < 1:
             raise ValueError("DMAS frame chunk must be positive")
         self._shape = tuple(channel_shape)
         self._chunk = int(frame_chunk)
         self._grid_shape = tuple(len(axis) for axis in grid)
         self._reconstruct = _prepare(
-            self._shape, grid, geom, np.asarray(angles), t_start, self._STEP, self._SLAB, _cuda_module(), cubic=True
+            self._shape, grid, geom, np.asarray(angles), t_start, self._STEP, self._SLAB, _cuda_module()
         )
 
-    def reconstruct(self, rc, cr):
-        """Return the frame-mean response as a CuPy `(nx, nz, ny)` float32 array.
+    def reconstruct(self, rc: cp.ndarray, cr: cp.ndarray) -> cp.ndarray:
+        """Return the frame-mean response.
 
         Parameters
         ----------
-        rc, cr : cupy.ndarray
-            Complex64 channel ensembles with the workspace's `channel_shape`.
+        rc, cr
+            Complex64 CuPy channel ensembles of shape `channel_shape`.
 
         Returns
         -------
         cupy.ndarray
-            Frame-mean response with shape `(nx, nz, ny)`.
+            Float32 response with shape `(nx, nz, ny)`.
 
         Raises
         ------
         ValueError
-            If an input shape differs from `channel_shape`.
+            An input shape differs from `channel_shape`.
         """
         if rc.shape != self._shape or cr.shape != self._shape:
             raise ValueError("RC and CR must match the workspace channel shape")

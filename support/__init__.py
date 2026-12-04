@@ -1,1 +1,1 @@
-"""Internal helpers shared by the benchmark, visualization and storage examples."""
+"""Probe model, scenes and GPU monitor shared by the benchmarks, validation and examples."""

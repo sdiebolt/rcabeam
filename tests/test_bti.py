@@ -7,10 +7,6 @@ from rcabeam import RCAGeometry, signed_sqrt
 from rcabeam.bti import bti_coherence, compound_channels, cross_coherence, kernel_grid, tensor_orientation
 
 
-def _complex(rng, shape):
-    return (rng.standard_normal(shape) + 1j * rng.standard_normal(shape)).astype(np.complex64)
-
-
 def _direct_coherence(rc, cr, x_index, y_index, subaperture):
     """Literal definition: every lateral position and RC x CR sub-aperture pair, one at a time."""
     nx, nz, ny, n_rc = rc.shape[:4]
@@ -39,10 +35,10 @@ def _direct_coherence(rc, cr, x_index, y_index, subaperture):
 
 @pytest.mark.parametrize("subaperture", [1, 3])
 @pytest.mark.parametrize("frames", [None, 2])
-def test_cross_coherence_matches_the_literal_definition(subaperture, frames):
+def test_cross_coherence_matches_the_literal_definition(subaperture, frames, random_iq):
     rng = np.random.default_rng(5)
     tail = () if frames is None else (frames,)
-    rc, cr = _complex(rng, (2, 4, 3, 7, *tail)), _complex(rng, (2, 4, 3, 5, *tail))
+    rc, cr = random_iq(rng, (2, 4, 3, 7, *tail)), random_iq(rng, (2, 4, 3, 5, *tail))
     x_index, y_index = np.array([2, 4]), np.array([1, 2, 3])
     coherence, lags = cross_coherence(rc, cr, x_index, y_index, subaperture=subaperture)
     expected = _direct_coherence(rc, cr, x_index, y_index, subaperture)
@@ -52,29 +48,19 @@ def test_cross_coherence_matches_the_literal_definition(subaperture, frames):
     assert coherence[6, 6] == pytest.approx(1)
 
 
-def test_fmas_coherence_sums_every_angle_pair():
-    """sgnsqrt is multiplicative, so FMAS-BTI's products equal the RC x CR angle-pair sum."""
-    rng = np.random.default_rng(0)
-    x, y = rng.standard_normal((3, 4, 5)) + 1j * rng.standard_normal((3, 4, 5)), rng.standard_normal((3, 6, 2))
-    y = y + 1j * rng.standard_normal((3, 6, 2))
-    compounded = signed_sqrt(x).sum(-1)[:, :, None] * np.conj(signed_sqrt(y).sum(-1))[:, None, :]
-    pairs = sum(signed_sqrt(x[..., m][:, :, None] * np.conj(y[..., p])[:, None, :]) for m in range(5) for p in range(2))
-    np.testing.assert_allclose(compounded, pairs)
-
-
-def _small_acquisition(rng, frames=None):
+def _small_acquisition(rng, random_iq, frames=None):
     el = (np.arange(6) - 2.5) * 0.2e-3
     geom = RCAGeometry(el, el, fs=24e6, f_demod=6e6, fnumber=None)
     angles = np.deg2rad([-6.0, 0.0, 7.0])
     starts = np.array([6.0e-6, 6.1e-6, 6.2e-6])
     tail = () if frames is None else (frames,)
-    return geom, angles, starts, _complex(rng, (120, 6, 3, *tail))
+    return geom, angles, starts, random_iq(rng, (120, 6, 3, *tail))
 
 
 @pytest.mark.parametrize("config", ["RC", "CR"])
-def test_fmas_compounds_the_signed_root_of_each_angle(config):
+def test_fmas_compounds_the_signed_root_of_each_angle(config, random_iq):
     rng = np.random.default_rng(1)
-    geom, angles, starts, iq = _small_acquisition(rng)
+    geom, angles, starts, iq = _small_acquisition(rng, random_iq)
     grid = kernel_grid(geom, [1, 2], [2, 3, 4], 7.5e-3 + np.arange(-2, 3) * 1540 / (2 * geom.fs))
     per_angle = [
         compound_channels(iq[:, :, [m]], angles[[m]], starts[m], grid, geom, config, method="cross", use_cuda=False)
@@ -93,9 +79,9 @@ def test_fmas_compounds_the_signed_root_of_each_angle(config):
 
 
 @pytest.mark.parametrize("method", ["cross", "fmas"])
-def test_frames_pool_into_one_map(method):
+def test_frames_pool_into_one_map(method, random_iq):
     rng = np.random.default_rng(2)
-    geom, angles, starts, iq = _small_acquisition(rng, frames=2)
+    geom, angles, starts, iq = _small_acquisition(rng, random_iq, frames=2)
     depths = 7.5e-3 + np.arange(-2, 3) * 1540 / (2 * geom.fs)
     grid = kernel_grid(geom, [2, 3], [2, 3], depths)
     stacked = compound_channels(iq, angles, starts, grid, geom, "RC", method=method, use_cuda=False)
@@ -112,6 +98,18 @@ def test_frames_pool_into_one_map(method):
         3,
     )
     np.testing.assert_allclose(pooled, direct, atol=1e-5)
+
+
+@pytest.mark.cuda_extension
+@pytest.mark.parametrize("config", ["RC", "CR"])
+def test_cross_compounding_on_the_gpu_matches_numpy(config, random_iq):
+    geom, angles, starts, iq = _small_acquisition(np.random.default_rng(4), random_iq)
+    grid = kernel_grid(geom, [1, 2], [2, 3, 4], 7.5e-3 + np.arange(-2, 3) * 1540 / (2 * geom.fs))
+    gpu, cpu = (
+        compound_channels(iq, angles, starts, grid, geom, config, method="cross", use_cuda=use_cuda)
+        for use_cuda in (True, False)
+    )
+    np.testing.assert_allclose(gpu, cpu, rtol=1e-4, atol=1e-4 * float(np.abs(cpu).max()))
 
 
 def _ridge(theta_deg, along=12.0, across=5.0, span=20):
@@ -142,9 +140,9 @@ def test_tensor_of_an_isotropic_or_empty_map():
         tensor_orientation(_ridge(0.0)[0], lags, r_min=5, r_max=2)
 
 
-def test_rejects_invalid_kernels_and_sub_apertures():
+def test_rejects_invalid_kernels_and_sub_apertures(random_iq):
     rng = np.random.default_rng(3)
-    rc, cr = _complex(rng, (1, 3, 1, 8)), _complex(rng, (1, 3, 1, 8))
+    rc, cr = random_iq(rng, (1, 3, 1, 8)), random_iq(rng, (1, 3, 1, 8))
     for subaperture in (0, 2, 9, True, 3.0):
         with pytest.raises(ValueError, match="subaperture"):
             cross_coherence(rc, cr, [4], [4], subaperture=subaperture)  # ty: ignore[invalid-argument-type]
@@ -156,7 +154,7 @@ def test_rejects_invalid_kernels_and_sub_apertures():
         cross_coherence(rc, cr, [3, 4], [4], subaperture=1)
     with pytest.raises(ValueError, match="share"):
         cross_coherence(rc, cr[:, :2], [4], [4], subaperture=1)
-    geom, angles, starts, iq = _small_acquisition(rng)
+    geom, angles, starts, iq = _small_acquisition(rng, random_iq)
     with pytest.raises(ValueError, match="method"):
         bti_coherence(iq, iq, angles, starts, geom, [2], [2], [7e-3], subaperture=1, method="dmas")  # ty: ignore[invalid-argument-type]
     with pytest.raises(ValueError, match="depths"):

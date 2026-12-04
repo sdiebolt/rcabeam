@@ -7,165 +7,39 @@ from rcabeam import (
     RCAGeometry,
     delay_rca_channel_data,
     delay_rca_channels,
-    dmas_ccf_acf_frame,
-    dmas_ccf_acf_from_channels,
-    fast_pd_from_channels,
     opw,
-    opw_pd_from_channels,
+    opw_numpy,
     rc_fmas_pd,
-    rc_fmas_pd_from_channels,
     simulate_point,
     xdoppler_pd,
-    xdoppler_pd_from_channels,
 )
-from rcabeam.fmas import rc_fmas
 
 pytestmark = pytest.mark.cuda_extension
 
-
-def test_xdoppler_cuda_matches_python() -> None:
-    """Public XDoppler CUDA path matches the Python reference."""
-    rng = np.random.default_rng(10)
-    iq = (rng.standard_normal((3, 2, 4, 8, 5)) + 1j * rng.standard_normal((3, 2, 4, 8, 5))).astype(np.complex64)
-    rc_idx = np.arange(4)
-    cr_idx = np.arange(4, 8)
-    np.testing.assert_allclose(
-        xdoppler_pd(iq, rc_idx, cr_idx),
-        xdoppler_pd(iq, rc_idx, cr_idx, use_cuda=False),
-        rtol=1e-5,
-        atol=1e-6,
-    )
+ELEMENTS = (np.arange(10) - 9 / 2) * 0.2e-3
+GEOM = RCAGeometry(x_el=ELEMENTS, y_el=ELEMENTS, fs=24e6, f_demod=6e6)
+ANGLES = np.deg2rad(np.linspace(-4, 4, 3))
+GRID = (np.linspace(-0.4e-3, 0.4e-3, 3), np.linspace(11.8e-3, 12.2e-3, 4), np.linspace(-0.4e-3, 0.4e-3, 3))
 
 
-def test_rc_fmas_cuda_matches_python() -> None:
-    """Public RC-FMAS CUDA path matches the Python reference."""
-    rng = np.random.default_rng(11)
-    iq = (rng.standard_normal((3, 2, 4, 8, 5)) + 1j * rng.standard_normal((3, 2, 4, 8, 5))).astype(np.complex64)
-    rc_idx = np.arange(4)
-    cr_idx = np.arange(4, 8)
-    expected = np.mean(np.abs(rc_fmas(iq, rc_idx, cr_idx)) ** 2, axis=-1)
-    np.testing.assert_allclose(rc_fmas_pd(iq, rc_idx, cr_idx), expected, rtol=1e-5, atol=1e-5)
+def test_opw_matches_numpy(random_iq) -> None:
+    iq = random_iq(np.random.default_rng(0), (5, 4, 3, 6, 2))
+    np.testing.assert_allclose(opw(iq), opw_numpy(iq), rtol=1e-6, atol=1e-6)
 
 
-def test_delay_rca_channels_cuda_matches_python_reference() -> None:
-    """RCA delay CUDA path matches the NumPy reference for RC and CR configs."""
-    f0 = 6e6
-    el = (np.arange(12) - 11 / 2) * 0.2e-3
-    geom = RCAGeometry(x_el=el, y_el=el, fs=4 * f0, f_demod=f0)
-    angles = np.deg2rad(np.linspace(-4, 4, 3))
-    grid = (np.linspace(-0.5e-3, 0.5e-3, 4), np.linspace(11.8e-3, 12.2e-3, 4), np.linspace(-0.5e-3, 0.5e-3, 3))
-    for config in ("RC", "CR"):
-        ch = simulate_point(geom, angles, (0.0, 12e-3, 0.0), 320, 8e-6, config)
-        np.testing.assert_allclose(
-            delay_rca_channels(ch, angles, 8e-6, grid, geom, config),
-            delay_rca_channels(ch, angles, 8e-6, grid, geom, config, use_cuda=False),
-            rtol=1e-4,
-            atol=1e-4,
-        )
+@pytest.mark.parametrize("pd, atol", [(xdoppler_pd, 1e-6), (rc_fmas_pd, 1e-5)])
+def test_aperture_power_matches_python(pd, atol, random_iq) -> None:
+    iq = random_iq(np.random.default_rng(10), (3, 2, 4, 8, 5))
+    rc_idx, cr_idx = np.arange(4), np.arange(4, 8)
+    np.testing.assert_allclose(pd(iq, rc_idx, cr_idx), pd(iq, rc_idx, cr_idx, use_cuda=False), rtol=1e-5, atol=atol)
 
 
-def test_fused_opw_pd_from_channels_matches_staged_reference() -> None:
-    """Fused OPW channel path matches staged delay plus OPW."""
-    f0 = 6e6
-    el = (np.arange(10) - 9 / 2) * 0.2e-3
-    geom = RCAGeometry(x_el=el, y_el=el, fs=4 * f0, f_demod=f0)
-    angles = np.deg2rad(np.linspace(-4, 4, 3))
-    grid = (np.linspace(-0.4e-3, 0.4e-3, 3), np.linspace(11.8e-3, 12.2e-3, 4), np.linspace(-0.4e-3, 0.4e-3, 3))
-    point = (0.0, 12e-3, 0.0)
-    rc = simulate_point(geom, angles, point, 320, 8e-6, "RC")
-    cr = simulate_point(geom, angles, point, 320, 8e-6, "CR")
-    rc_vol = delay_rca_channels(rc, angles, 8e-6, grid, geom, "RC", use_cuda=False)
-    cr_vol = delay_rca_channels(cr, angles, 8e-6, grid, geom, "CR", use_cuda=False)
-    expected = np.abs(opw(np.concatenate([rc_vol, cr_vol], axis=-1)[..., None], use_cuda=False)[..., 0]) ** 2
-    np.testing.assert_allclose(opw_pd_from_channels(rc, cr, angles, 8e-6, grid, geom), expected, rtol=1e-4, atol=1e-4)
-
-
-def test_fused_xdoppler_pd_from_channels_matches_staged_reference() -> None:
-    """Fused XDoppler channel path matches staged delay plus XDoppler."""
-    f0 = 6e6
-    el = (np.arange(10) - 9 / 2) * 0.2e-3
-    geom = RCAGeometry(x_el=el, y_el=el, fs=4 * f0, f_demod=f0)
-    angles = np.deg2rad(np.linspace(-4, 4, 3))
-    grid = (np.linspace(-0.4e-3, 0.4e-3, 3), np.linspace(11.8e-3, 12.2e-3, 4), np.linspace(-0.4e-3, 0.4e-3, 3))
-    point = (0.0, 12e-3, 0.0)
-    rc = simulate_point(geom, angles, point, 320, 8e-6, "RC")
-    cr = simulate_point(geom, angles, point, 320, 8e-6, "CR")
-    rc_vol = delay_rca_channels(rc, angles, 8e-6, grid, geom, "RC", use_cuda=False)
-    cr_vol = delay_rca_channels(cr, angles, 8e-6, grid, geom, "CR", use_cuda=False)
-    rc_idx = np.arange(len(angles))
-    cr_idx = np.arange(len(angles), 2 * len(angles))
-    expected = xdoppler_pd(np.concatenate([rc_vol, cr_vol], axis=-1)[..., None], rc_idx, cr_idx, use_cuda=False)
-    np.testing.assert_allclose(
-        xdoppler_pd_from_channels(rc, cr, angles, 8e-6, grid, geom), expected, rtol=1e-4, atol=1e-4
-    )
-
-
-def test_fused_rc_fmas_pd_from_channels_matches_staged_reference() -> None:
-    """Fused RC-FMAS channel path matches staged delay plus RC-FMAS."""
-    f0 = 6e6
-    el = (np.arange(10) - 9 / 2) * 0.2e-3
-    geom = RCAGeometry(x_el=el, y_el=el, fs=4 * f0, f_demod=f0)
-    angles = np.deg2rad(np.linspace(-4, 4, 3))
-    grid = (np.linspace(-0.4e-3, 0.4e-3, 3), np.linspace(11.8e-3, 12.2e-3, 4), np.linspace(-0.4e-3, 0.4e-3, 3))
-    point = (0.0, 12e-3, 0.0)
-    rc = simulate_point(geom, angles, point, 320, 8e-6, "RC")
-    cr = simulate_point(geom, angles, point, 320, 8e-6, "CR")
-    rc_vol = delay_rca_channels(rc, angles, 8e-6, grid, geom, "RC", use_cuda=False)
-    cr_vol = delay_rca_channels(cr, angles, 8e-6, grid, geom, "CR", use_cuda=False)
-    rc_idx = np.arange(len(angles))
-    cr_idx = np.arange(len(angles), 2 * len(angles))
-    expected = rc_fmas_pd(np.concatenate([rc_vol, cr_vol], axis=-1)[..., None], rc_idx, cr_idx, use_cuda=False)
-    np.testing.assert_allclose(
-        rc_fmas_pd_from_channels(rc, cr, angles, 8e-6, grid, geom), expected, rtol=1e-4, atol=1e-4
-    )
-
-
-def test_fast_pd_from_channels_matches_individual_fused_paths() -> None:
-    """One-pass fused fast path matches the individual fused channel paths."""
-    f0 = 6e6
-    el = (np.arange(10) - 9 / 2) * 0.2e-3
-    geom = RCAGeometry(x_el=el, y_el=el, fs=4 * f0, f_demod=f0)
-    angles = np.deg2rad(np.linspace(-4, 4, 3))
-    grid = (np.linspace(-0.4e-3, 0.4e-3, 3), np.linspace(11.8e-3, 12.2e-3, 4), np.linspace(-0.4e-3, 0.4e-3, 3))
-    point = (0.0, 12e-3, 0.0)
-    rc = simulate_point(geom, angles, point, 320, 8e-6, "RC")
-    cr = simulate_point(geom, angles, point, 320, 8e-6, "CR")
-    opw_got, xd_got, fmas_got = fast_pd_from_channels(rc, cr, angles, 8e-6, grid, geom)
-    np.testing.assert_allclose(opw_got, opw_pd_from_channels(rc, cr, angles, 8e-6, grid, geom), rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(
-        xd_got, xdoppler_pd_from_channels(rc, cr, angles, 8e-6, grid, geom), rtol=1e-4, atol=1e-4
-    )
-    np.testing.assert_allclose(
-        fmas_got, rc_fmas_pd_from_channels(rc, cr, angles, 8e-6, grid, geom), rtol=1e-4, atol=1e-4
-    )
-
-
-def test_fused_dmas_ccf_acf_from_channels_matches_staged_reference() -> None:
-    """Fused DMAS-CCF-ACF channel path matches staged reference."""
-    f0 = 6e6
-    el = (np.arange(8) - 7 / 2) * 0.2e-3
-    geom = RCAGeometry(x_el=el, y_el=el, fs=4 * f0, f_demod=f0)
-    angles = np.deg2rad(np.linspace(-4, 4, 3))
-    grid = (np.linspace(-0.4e-3, 0.4e-3, 3), np.linspace(11.8e-3, 12.2e-3, 3), np.linspace(-0.4e-3, 0.4e-3, 3))
-    point = (0.0, 12e-3, 0.0)
-    rc = simulate_point(geom, angles, point, 320, 8e-6, "RC")
-    cr = simulate_point(geom, angles, point, 320, 8e-6, "CR")
-    expected = dmas_ccf_acf_frame(rc, cr, angles, angles, 8e-6, 8e-6, grid, geom)["dmas_ccf_acf"]
-    np.testing.assert_allclose(
-        dmas_ccf_acf_from_channels(rc, cr, angles, 8e-6, grid, geom), expected, rtol=1e-4, atol=1e-4
-    )
-
-
-def test_delay_rca_channel_data_cuda_matches_python_reference() -> None:
-    """RCA channel-domain delay CUDA path matches the NumPy reference."""
-    f0 = 6e6
-    el = (np.arange(10) - 9 / 2) * 0.2e-3
-    geom = RCAGeometry(x_el=el, y_el=el, fs=4 * f0, f_demod=f0)
-    angles = np.deg2rad(np.linspace(-4, 4, 3))
-    grid = (np.linspace(-0.4e-3, 0.4e-3, 3), np.linspace(11.8e-3, 12.2e-3, 4), np.linspace(-0.4e-3, 0.4e-3, 3))
-    for config in ("RC", "CR"):
-        ch = simulate_point(geom, angles, (0.0, 12e-3, 0.0), 320, 8e-6, config)
-        got = delay_rca_channel_data(ch, angles, 8e-6, grid, geom, config)
-        expected = delay_rca_channel_data(ch, angles, 8e-6, grid, geom, config, use_cuda=False)
-        for actual, desired in zip(got, expected, strict=True):
-            np.testing.assert_allclose(actual, desired, rtol=1e-4, atol=1e-4)
+@pytest.mark.parametrize("config", ["RC", "CR"])
+@pytest.mark.parametrize("delay", [delay_rca_channels, delay_rca_channel_data])
+def test_delay_matches_python(delay, config) -> None:
+    ch = simulate_point(GEOM, ANGLES, (0.0, 12e-3, 0.0), 320, 8e-6, config)
+    got, expected = (delay(ch, ANGLES, 8e-6, GRID, GEOM, config, use_cuda=use_cuda) for use_cuda in (True, False))
+    if delay is delay_rca_channels:
+        got, expected = (got,), (expected,)
+    for actual, desired in zip(got, expected, strict=True):
+        np.testing.assert_allclose(actual, desired, rtol=1e-4, atol=1e-4)

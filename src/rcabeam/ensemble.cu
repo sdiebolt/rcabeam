@@ -319,7 +319,8 @@ __global__ void dmas_batched(const float2 *rc, const float2 *cr,
     atomicAdd(pd + 2 * voxel, pr / nt);
 }
 
-// Method 6 compresses each angle's channel sum like RC-FMAS but, like method 5, returns the RC and CR sums apart.
+// Method 6 compresses each angle's channel sum like RC-FMAS but, like method 5,
+// returns the RC and CR sums separately.
 __host__ __device__ constexpr bool compresses_angles(int method) {
   return method == 2 || method == 6;
 }
@@ -434,10 +435,11 @@ __device__ float4 load_iq_pair(const float2 *iq, unsigned offset) {
   }
 }
 
-// METHOD follows rcabeam_ensemble_device: 0 OPW, 1 XDoppler, 2 RC-FMAS and
-// 5 separate aperture IQ. All four share the same per-configuration channel
-// sums, so they differ only in the per-angle compression (RC-FMAS) and in the
-// epilogue that combines the RC and CR accumulators.
+// METHOD follows rcabeam_ensemble_device: 0 OPW, 1 XDoppler, 2 RC-FMAS, 5
+// separate apertures and 6 separate apertures after the per-angle square root.
+// All five share the same per-configuration channel sums; they differ only in
+// the per-angle compression (methods 2 and 6) and in the epilogue that combines
+// the RC and CR accumulators.
 template <int BATCH_FRAMES, int VOXELS_PER_WARP, bool HALF = false,
           int METHOD = 0, int INTERP = INTERPOLATION_LINEAR>
 __global__ void
@@ -848,7 +850,7 @@ launch_cooperative(const void *rc, const void *cr, const float4 *rx,
                     (128 / FRAME_LANES * OPW_VOXELS_PER_WARP);
   size_t remainder = nt % OPW_BATCH_FRAMES;
 #define COOPERATIVE(B, V, GRID, FIRST)                                         \
-  opw_cooperative<B, V, HALF, METHOD, INTERP><<<GRID, 128>>>(                          \
+  opw_cooperative<B, V, HALF, METHOD, INTERP><<<GRID, 128>>>(                  \
       static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
       tx, starts, pd, static_cast<float2 *>(signal), ns, nc, na, nt, nv, fs,   \
       FIRST)
@@ -909,7 +911,7 @@ static rcabeam_status ensemble_impl(
   dim3 tiled_grid(grid.x, (nt + FRAME_LANES * REGISTER_FRAMES - 1) /
                               (FRAME_LANES * REGISTER_FRAMES));
 #define TILED(M)                                                               \
-  beamform_tiled<M, HALF && (M == 0), INTERP><<<tiled_grid, 128>>>(                                      \
+  beamform_tiled<M, HALF && (M == 0), INTERP><<<tiled_grid, 128>>>(            \
       static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
       tx, starts, pd, static_cast<float2 *>(signal), ns, nc, na, nt, nv, fs)
   // OPW, XDoppler, RC-FMAS and separate apertures share the cooperative
@@ -917,7 +919,7 @@ static rcabeam_status ensemble_impl(
   // so the other methods always instantiate the FP32 variant.
 #define COOPERATIVE_OR_TILED(M, H)                                             \
   if (cooperative_layout<H>(rc, cr, ns, nc, na, nt, nv)) {                     \
-    rcabeam_status status = launch_cooperative<H, M, INTERP>(                          \
+    rcabeam_status status = launch_cooperative<H, M, INTERP>(                  \
         rc, cr, rx, tx, starts, pd, signal, ns, nc, na, nt, nv, fs);           \
     if (status != RCABEAM_SUCCESS)                                             \
       return status;                                                           \
@@ -949,7 +951,7 @@ static rcabeam_status ensemble_impl(
     dim3 stsw_grid(grid.x, (nt + FRAME_LANES * STSW_FRAMES - 1) /
                                (FRAME_LANES * STSW_FRAMES));
 #define STSW(K)                                                                \
-  stsw_tiled<K, INTERP><<<stsw_grid, 128>>>(                                           \
+  stsw_tiled<K, INTERP><<<stsw_grid, 128>>>(                                   \
       static_cast<const float2 *>(rc), static_cast<const float2 *>(cr), rx,    \
       tx, starts, pd, static_cast<float2 *>(workspace), ns, nc, na, nt, nv,    \
       fs)

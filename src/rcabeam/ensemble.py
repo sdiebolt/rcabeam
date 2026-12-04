@@ -8,7 +8,7 @@ from typing import Literal, TypedDict
 import numpy as np
 from numpy.typing import NDArray
 
-from rcabeam.sim import Interpolation, RCAGeometry, _scan_coords, check_interpolation
+from rcabeam.sim import Interpolation, RCAGeometry, _f32, _fnumber_arg, _scan_coords, _starts, check_interpolation
 
 Method = Literal["opw", "xdoppler", "rc_fmas", "dmas", "dmas_hybrid", "st_sw"]
 IQStorage = Literal["float32", "float16"]
@@ -16,7 +16,7 @@ _METHODS = {"opw": 0, "xdoppler": 1, "rc_fmas": 2, "dmas": 3, "st_sw": 4, "apert
 
 
 class EnsembleTiming(TypedDict):
-    """Host wall time for completed raw RC/CR uploads, excluding allocation."""
+    """Wall time in seconds of copying the RC/CR channels to the GPU."""
 
     raw_upload_seconds: float
 
@@ -81,7 +81,7 @@ def _run(
         raise ValueError("F-number must be positive or None")
     if method == "st_sw" and (k < 2 or k > 4 or len(angles) < k):
         raise ValueError("St-SW requires 2 <= k <= 4 and at least k angles")
-    starts = np.ascontiguousarray(np.broadcast_to(np.asarray(t_start, dtype=np.float32), (len(angles),)))
+    starts = _starts(t_start, len(angles))
     if not all(np.isfinite(a).all() for a in (angles, starts, geom.x_el, geom.y_el)):
         raise ValueError("Geometry and sample starts must be finite")
     from rcabeam._cuda_impl import ensemble_from_channels
@@ -101,9 +101,9 @@ def _run(
         np.ascontiguousarray(rc, dtype=np.complex64),
         np.ascontiguousarray(cr, dtype=np.complex64),
         scan,
-        np.ascontiguousarray(geom.x_el, dtype=np.float32),
-        np.ascontiguousarray(geom.y_el, dtype=np.float32),
-        np.ascontiguousarray(angles, dtype=np.float32),
+        _f32(geom.x_el),
+        _f32(geom.y_el),
+        _f32(angles),
         starts,
         pd,
         signal,
@@ -111,7 +111,7 @@ def _run(
         float(geom.c),
         float(geom.fs),
         float(geom.f_demod),
-        -1.0 if geom.fnumber is None else float(geom.fnumber),
+        _fnumber_arg(geom),
         _METHODS[method],
         k,
         iq_storage == "float16",
@@ -148,13 +148,12 @@ def ensemble_pd_from_channels(
     iq_storage: IQStorage = "float32",
     interpolation: Interpolation = "linear",
 ) -> NDArray[np.float32]:
-    """Reconstruct a channel ensemble and reduce it without exporting IQ.
+    """Beamform a channel ensemble and reduce it over frames to a power volume.
 
     Parameters
     ----------
     rc, cr
         Complex channel ensembles, `(samples, channels, angles, frames)`.
-        Frames must be the innermost dimension for coalesced CUDA loads.
     angles
         Shared RC/CR steering angles in radians.
     t_start
@@ -164,26 +163,22 @@ def ensemble_pd_from_channels(
     geom
         Geometry and demodulation parameters.
     method
-        Independent beamformer: OPW, XDoppler, RC-FMAS, DMAS-CCF-ACF, or St-SW.
-        `dmas_hybrid` approximates DMAS-CCF-ACF with half-sample delay tables
-        and axial cubic splines; it requires float32 IQ storage.
+        Beamformer: `opw`, `xdoppler`, `rc_fmas`, `dmas` (DMAS-CCF-ACF) or `st_sw`.
+        `dmas_hybrid` is a faster approximation of `dmas` (see `rcabeam.dmas.hybrid`).
     k
         Interleaved angle subsets for St-SW, 2 to 4.
     frame_chunk
         Frames per batch for `dmas_hybrid`, bounding its device scratch memory.
     timings
-        Optional dictionary populated with `raw_upload_seconds`: completed
-        raw-channel H2D wall time, including staging but excluding allocation.
-        Subtracting it estimates upload-free processing, not actual GPU DMA.
+        If given, receives `raw_upload_seconds`, the wall time of copying the
+        channels to the GPU.
     iq_storage
-        Packed device sample storage; `float16` is opt-in and OPW-only.
-        Input uploads remain complex64. Interpolation/accumulation stay FP32.
-        Components must be finite and within +/-65504; underflow and rounding
-        can lose weak signals. Rescale inputs explicitly when needed.
+        Precision of the channel samples on the GPU. `float16` halves their memory
+        but rounds them and needs components within +/-65504; OPW only. Arithmetic
+        stays float32.
     interpolation
-        Fast-time interpolation of the channel IQ: `nearest`, `linear` (default) or
-        `cubic` (Catmull-Rom). Every mode accepts the same samples; cubic taps beyond
-        either end repeat the nearest valid sample. `dmas_hybrid` only supports `linear`.
+        Fast-time interpolation: `nearest`, `linear` or `cubic` (Catmull-Rom).
+        `dmas_hybrid` only supports `linear`.
 
     Returns
     -------
@@ -200,10 +195,9 @@ def ensemble_pd_from_channels(
 
     Notes
     -----
-    This is an unfiltered reduction, NOT a complete functional ultrasound
-    pipeline. For filtered OPW, filter the linear IQ from `beamform_ensemble`
-    before power reduction. For XDoppler, filter both outputs of
-    `beamform_apertures` before forming their complex cross-product.
+    No clutter filter is applied. To filter, get the IQ from `beamform_ensemble`
+    (OPW) or both apertures from `beamform_apertures` (XDoppler), filter it, then
+    reduce it.
     """
     if method == "dmas_hybrid" and interpolation != "linear":
         raise ValueError("dmas_hybrid only supports linear interpolation")
@@ -242,12 +236,12 @@ def beamform_ensemble(
     iq_storage: IQStorage = "float32",
     interpolation: Interpolation = "linear",
 ) -> NDArray[np.complex64]:
-    """Return linear OPW IQ or the specified nonlinear slow-time signal.
+    """Beamform a channel ensemble into one complex volume per frame.
 
     Parameters
     ----------
     rc, cr
-        Frame-inner channel IQ, `(samples, channels, angles, frames)`.
+        Channel IQ, `(samples, channels, angles, frames)`.
     angles
         Shared RC/CR steering angles in radians.
     t_start
@@ -257,18 +251,10 @@ def beamform_ensemble(
     geom
         Geometry and demodulation parameters.
     method
-        OPW IQ, XDoppler complex cross-products, or RC-FMAS nonlinear signal.
-        Only OPW is conventional linear DAS IQ.
-    timings
-        Optional dictionary populated with completed raw-channel H2D wall time
-        in `raw_upload_seconds`. Excludes allocation; not a GPU DMA benchmark.
-    iq_storage
-        Packed device sample storage; `float16` is OPW-only and requires finite
-        components within +/-65504. Uploads/output remain complex64 and
-        arithmetic stays FP32, but storage rounding/underflow are not lossless.
-    interpolation
-        Fast-time interpolation of the channel IQ: `nearest`, `linear` (default) or
-        `cubic` (Catmull-Rom).
+        `opw` returns linear IQ; `xdoppler` the RC x conj(CR) product and `rc_fmas`
+        the RC-FMAS signal, both nonlinear.
+    timings, iq_storage, interpolation
+        As in `ensemble_pd_from_channels`.
 
     Returns
     -------

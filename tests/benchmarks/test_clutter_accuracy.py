@@ -1,18 +1,15 @@
-"""Numerical envelope has controlled inputs, explicit failures and component probes."""
+"""The accuracy sweep has controlled inputs, explicit failures and per-component errors."""
 
-import importlib
 from itertools import pairwise
 
 import numpy as np
 import pytest
 
-
-@pytest.fixture
-def accuracy(monkeypatch):
-    return importlib.import_module("benchmarks.clutter_accuracy")
+from benchmarks import clutter_accuracy as accuracy
+from benchmarks.common import power, relative_l2
 
 
-def test_controlled_strength_gap_and_reproducibility(accuracy):
+def test_controlled_strength_gap_and_reproducibility():
     for gap in accuracy.GAPS:
         parts = accuracy.components(48, 16, 42, 100, gap)
         again = accuracy.components(48, 16, 42, 100, gap)
@@ -27,7 +24,7 @@ def test_controlled_strength_gap_and_reproducibility(accuracy):
     assert not np.array_equal(parts["blood"], accuracy.components(48, 16, 43, 100, gap)["blood"])
 
 
-def test_overlap_is_not_orthogonal_and_strength_is_paired(accuracy):
+def test_overlap_is_not_orthogonal_and_strength_is_paired():
     a = accuracy.components(48, 16, 42, 10)
     b = accuracy.components(48, 16, 42, 1000)
     np.testing.assert_allclose(b["tissue"], 100 * a["tissue"])
@@ -39,15 +36,16 @@ def test_overlap_is_not_orthogonal_and_strength_is_paired(accuracy):
 
 
 @pytest.mark.parametrize("options", [dict(frames=15), dict(rows=16), dict(seeds=0), dict(input_dtype="float32")])
-def test_invalid_accuracy_arguments(accuracy, options):
+def test_invalid_accuracy_arguments(options):
     with pytest.raises(ValueError):
         accuracy.run(**{"input_dtype": "complex128", **options})
 
 
 @pytest.mark.parametrize("input_dtype", ["complex64", "complex128"])
-def test_accuracy_metrics_use_one_mixture_basis_and_original_t(accuracy, input_dtype, monkeypatch):
+def test_accuracy_metrics_use_one_mixture_basis_and_original_t(input_dtype, monkeypatch):
     cp = pytest.importorskip("cupy")
-    backend = importlib.import_module("rcabeam.gpu_clutter")
+    from rcabeam import gpu_clutter as backend
+
     parts = accuracy.components(48, 16, 42, 10, 2)
     copies = {name: value.copy() for name, value in parts.items()}
     stored = {name: value.astype(input_dtype) for name, value in parts.items()}
@@ -80,11 +78,11 @@ def test_accuracy_metrics_use_one_mixture_basis_and_original_t(accuracy, input_d
             assert result["metrics"]["tissue_error_over_input_blood"] < 1e-4
     for name in parts:
         np.testing.assert_array_equal(parts[name], copies[name])
-    np.testing.assert_allclose(accuracy._power(np.ones((5, 16), complex)), np.ones(5))
-    assert accuracy._relative(np.zeros(3), np.zeros(3)) is None
+    np.testing.assert_allclose(power(np.ones((5, 16), complex)), np.ones(5))
+    assert relative_l2(np.zeros(3), np.zeros(3)) is None
 
 
-def test_envelope_exposes_weak_precision_and_compression_loss(accuracy):
+def test_envelope_exposes_weak_precision_and_compression_loss():
     pytest.importorskip("cupy")
     parts = accuracy.components(64, 32, 42, 1e7, 1.000001)
     records = accuracy.evaluate(parts, input_dtype="complex128", metadata={})
@@ -98,9 +96,10 @@ def test_envelope_exposes_weak_precision_and_compression_loss(accuracy):
 
 
 @pytest.mark.parametrize("failure", ["solver", "memory", "basis"])
-def test_numerical_failures_are_records_not_precision_fallback(accuracy, monkeypatch, failure):
+def test_numerical_failures_are_records_not_precision_fallback(monkeypatch, failure):
     cp = pytest.importorskip("cupy")
-    backend = importlib.import_module("rcabeam.gpu_clutter")
+    from rcabeam import gpu_clutter as backend
+
     original = backend.temporal_basis
     failures = []
 
@@ -125,9 +124,10 @@ def test_numerical_failures_are_records_not_precision_fallback(accuracy, monkeyp
         assert all("metrics" in record["variants"][name] for name in ("svd128", "svd64", "gram128"))
 
 
-def test_tissue_error_uses_blood_denominator_not_tissue_or_mixture(accuracy, monkeypatch):
+def test_tissue_error_uses_blood_denominator_not_tissue_or_mixture(monkeypatch):
     cp = pytest.importorskip("cupy")
-    backend = importlib.import_module("rcabeam.gpu_clutter")
+    from rcabeam import gpu_clutter as backend
+
     parts = accuracy.components(32, 16, 42, 100, 2)
     original = backend.apply_temporal_filter
 
@@ -145,7 +145,7 @@ def test_tissue_error_uses_blood_denominator_not_tissue_or_mixture(accuracy, mon
         np.testing.assert_allclose(metrics["tissue_application_error_over_input_blood"], 0.01, atol=1e-10)
 
 
-def test_accuracy_spans_gram_and_projection_chunks(accuracy):
+def test_accuracy_spans_gram_and_projection_chunks():
     pytest.importorskip("cupy")
     records = accuracy.evaluate(accuracy.components(16385, 16, 42, 10, 2), input_dtype="complex128", metadata={})
     for record in records:
@@ -155,15 +155,14 @@ def test_accuracy_spans_gram_and_projection_chunks(accuracy):
         assert result["metrics"]["tissue_error_over_input_blood"] < 1e-3
 
 
-def test_accuracy_compact_output(accuracy, monkeypatch, capsys):
+def test_accuracy_compact_output(monkeypatch, capsys):
     pytest.importorskip("cupy")
     monkeypatch.setattr(accuracy, "RATIOS", (10.0,))
     monkeypatch.setattr(accuracy, "GAPS", (2.0,))
     report = accuracy.run(rows=32, frames=16, seeds=1, input_dtype="complex128")
     assert len(report["cases"]) == 4
     assert report["input_dtype"] == "complex128"
-    assert report["cupy_complex64_compute_type"]
-    assert report["math_environment"].keys() == {"CUPY_TF32", "NVIDIA_TF32_OVERRIDE"}
+    assert {"cublas_math_mode", "cupy_complex64_compute_type"} <= set(report)
     text = capsys.readouterr().out
     assert "Worst errors" in text and "EVD64" in text and "SVD128" in text
     assert '"singular_values"' not in text and len(text.splitlines()) < 85

@@ -12,7 +12,7 @@ console = Console()
 
 
 def _matrix_reference(grid, geom, nsamp):
-    """Reconstruct the optional five-wave FPM reference on matched display axes."""
+    """Reconstruct the optional fully populated matrix (FPM) reference, five plane waves, on the same axes."""
     try:
         import mach  # noqa: F401
     except ModuleNotFoundError as error:
@@ -27,7 +27,7 @@ def _matrix_reference(grid, geom, nsamp):
         TARGETS,
         steering=np.deg2rad(np.array([[0, 0], [-3, 0], [3, 0], [0, -3], [0, 3]])),
         nsamp=nsamp,
-        t_start=2e-6,
+        t_start=probe.T_START_S,
         fs=geom.fs,
         f0=geom.f_demod,
         c=geom.c,
@@ -74,7 +74,7 @@ def _volumes(raw, angles, grid, geom, scene, view):
             yield WEIGHTS[0], weight
     if view in ("all", "dmas"):
         yield DMAS[0], native_maps(raw, grid, geom, angles, "dmas")[0]
-        yield DMAS[1], hybrid_dmas(raw, angles, grid, geom)
+        yield DMAS[1], hybrid_dmas(raw, grid, geom, angles)
     if view == "all":
         yield "RC-FMAS", native_maps(raw, grid, geom, angles, "rc_fmas")[0]
         if scene == "targets":
@@ -118,8 +118,7 @@ def main(*, show=True, scene="targets", view="all", save=None):
     cp.get_default_memory_pool().free_all_blocks()
     console.print(f"{SCENES[scene]} · {len(volumes)} layers")
     if save is not None:
-        with open(save, "wb") as file:
-            np.savez_compressed(file, scene=scene, view=view, x=grid[0], z=grid[1], y=grid[2], **dict(volumes))
+        np.savez_compressed(save, scene=scene, view=view, x=grid[0], z=grid[1], y=grid[2], **dict(volumes))
     if show:
         display(volumes, grid, scene, view)
     return volumes, grid

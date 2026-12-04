@@ -17,7 +17,7 @@ def _signals(velocity, frames=32, voxels=400, offset=None, seed=0):
     rng = np.random.default_rng(seed)
     phi_rc = rng.uniform(-np.pi, np.pi, voxels)
     delta = rng.uniform(-1.0, 1.0, voxels) if offset is None else np.full(voxels, offset)  # RC minus CR phase.
-    advance = _phase_per_period(velocity)
+    advance = np.reshape(_phase_per_period(velocity), (-1, 1))  # Scalar or per-voxel velocity.
     i = np.arange(frames)
     rc = np.exp(1j * (phi_rc[:, None] + advance * i))
     cr = np.exp(1j * (phi_rc[:, None] - delta[:, None] + advance * (i + 0.5)))  # Half a period later.
@@ -48,9 +48,8 @@ def test_xdoppler_reaches_twice_the_nyquist_velocity_of_kasai_when_the_offset_is
     assert kasai_velocity(rc, PERIOD, F0).mean() == pytest.approx(velocity - 2 * kasai_limit, rel=1e-6)  # Aliased.
 
 
-def test_box_mean_matches_a_direct_average_with_repeated_edges():
-    rng = np.random.default_rng(1)
-    values = rng.normal(size=(5, 6, 4)) + 1j * rng.normal(size=(5, 6, 4))
+def test_box_mean_matches_a_direct_average_with_repeated_edges(random_iq):
+    values = random_iq(np.random.default_rng(1), (5, 6, 4), complex)
     out = _box_mean(values, 3, (0, 1, 2))
     padded = np.pad(values, 1, mode="edge")
     expected = np.empty_like(values)
@@ -62,13 +61,20 @@ def test_box_mean_matches_a_direct_average_with_repeated_edges():
     assert _box_mean(values, 1, (0, 1, 2)) is values
 
 
-def test_spatial_window_averages_the_correlations_before_the_phase():
-    rc, cr = _signals(3e-3, voxels=27)
-    rc, cr = (v.reshape(3, 3, 3, -1) for v in (rc, cr))
+def test_spatial_window_averages_the_correlations_before_the_phase(random_iq):
+    velocities = np.random.default_rng(2).uniform(-6e-3, 6e-3, 27)
+    rc, cr = _signals(velocities, voxels=27)
+    noise = random_iq(np.random.default_rng(3), (2, *rc.shape), complex)
+    rc, cr = (v.reshape(3, 3, 3, -1) for v in (rc + 0.5 * noise[0], cr + 0.5 * noise[1]))
     plain = xdoppler_velocity(rc, cr, PERIOD, F0)
     smoothed = xdoppler_velocity(rc, cr, PERIOD, F0, window=3)
-    assert plain.shape == smoothed.shape == (3, 3, 3)
-    np.testing.assert_allclose(smoothed, 3e-3, atol=1e-9)
+    first, second = (
+        _box_mean(np.sum(a * np.conj(b), axis=-1), 3, (0, 1, 2)) for a, b in ((cr, rc), (rc[..., 1:], cr[..., :-1]))
+    )
+    expected = -1540.0 * (np.angle(first) + np.angle(second)) / (4 * np.pi * F0 * PERIOD)
+    np.testing.assert_allclose(smoothed, expected, rtol=1e-12, atol=1e-12)
+    # Averaging the velocities instead gives a different map.
+    assert not np.allclose(smoothed, _box_mean(plain, 3, (0, 1, 2)), rtol=1e-3, atol=1e-6)
 
 
 def test_invalid_inputs_are_rejected():

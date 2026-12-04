@@ -1,42 +1,15 @@
-"""Compare Cross-BTI and FMAS-BTI with the published RCA-BTI alternatives on fiber phantoms.
+"""Compare Cross-BTI and FMAS-BTI with published RCA-BTI methods on simulated fiber phantoms.
 
-Methods, all on the same simulated probe (an N + N RCA at 0.2 mm pitch, 6 MHz, plane waves over
-+-15 degrees; the linear probe is N elements at the same pitch):
+Methods: Cross-BTI and FMAS-BTI (``rcabeam.bti``); Chen & Li 2026 (sub-plane-wave groups, one RC + CR
+acquisition); a rotated RCA (Pham et al. 2026) and a rotated linear probe (Guillaumin et al. 2022), both
+needing ``--directions`` probe rotations. See ``validation/bti_baselines.py``.
 
-- **Cross-BTI** and **FMAS-BTI** (``rcabeam.bti``): one RC + CR acquisition, sub-aperture
-  cross-coherence on the 2-D lag plane, coherence tensor.
-- **Chen & Li 2026** (``validation.bti_baselines``): the same RC + CR acquisition, sub-plane-wave
-  compounding into ``--groups`` groups, per-mode ellipse and vector sum, with the components read
-  as in their Fig. 2 (``vector_sum``). 16 groups of the 31 angles gave the smallest error on their
-  own configuration (the sparse phantom below) among 8, 16 and 31.
-- **Rotated RCA, Pham et al. 2026**: RR and CC at ``--directions`` probe rotations over 180
-  degrees, coherence area, polar ellipse. With a symmetric probe CC at rotation psi is RR at
-  psi - 90 degrees, so each direction is simulated once and gets two independent noise draws.
-- **Rotated linear probe, Guillaumin et al. 2022**: ``--directions`` rotations, coherence factor,
-  polar ellipse.
-
-Phantoms (a disk of fibers at 6.8-8.2 mm, so its support is the same at every rotation; three
-10 x 10-element kernels at 7.2, 7.5 and 7.8 mm on the probe axis):
-
-- **sweep**: one orientation per phantom, mirrored pairs +-theta plus 0 and 90 degrees. A method
-  that cannot tell +theta from -theta shows **sign flips**: estimates closer to the mirror image
-  than to the truth (counted where the truth is at least 10 degrees from both axes).
-- **neighbours**: the configuration of Chen & Li's Fig. 2, fibers at theta0 over the kernel and at
-  theta0 + 19 and theta0 + 37 degrees on either side (26, 45 and 63 degrees for theta0 = 26), and
-  its mirror image.
-- **crossing**: two interleaved fiber populations at 0 and 60 degrees; a single-direction estimator
-  should return the bisector (30 degrees) with a lower anisotropy.
-- **sparse**: Chen & Li's own simulation, three isolated bundles of three line fibers (26 degrees
-  through the kernel, 45 and 63 degrees beside it) at the middle kernel depth, and its mirror image.
-  This is where their method was shown to work, so it checks our reconstruction of it.
-- **isotropic**: speckle, the anisotropy floor.
-
-Orientation errors are pooled over the sweep and neighbours phantoms (dense, tissue-like fibers) and
-compared with Cross-BTI by a paired sign-flip permutation test; the sparse phantoms are reported
-apart. Timing is the processing of one kernel (delays, coherence and
-orientation, simulation excluded) on this machine's CPU unless ``--cuda``; transmit counts and probe
-motion describe the acquisition. Same first-order simulator as ``validation.bti``, so the errors
-are best-case for every method.
+Phantoms (fibers at 6.8-8.2 mm, scored on 10 x 10-element kernels): single orientations (``--sweep``),
+neighbouring orientations, two crossing populations, Chen & Li's sparse bundles, and isotropic speckle.
+Errors are pooled over the sweep and neighbour phantoms and compared with Cross-BTI by a paired
+permutation test. A sign flip is an estimate closer to the mirror image of the truth than to the truth.
+Timing covers one kernel's processing, not the simulation. The simulator is first order, so errors are
+best-case.
 """
 
 import argparse
@@ -51,7 +24,7 @@ from numpy.typing import NDArray
 from rich.console import Console
 from rich.table import Table
 
-from rcabeam.bti import BtiMethod, bti_coherence, tensor_orientation
+from rcabeam.bti import BtiMethod, bti_coherence, kernel_grid, tensor_orientation
 from rcabeam.sim import RCAGeometry
 from validation import bti
 from validation import bti_baselines as base
@@ -208,7 +181,7 @@ def record_length(setup: Setup, geom: RCAGeometry, t_start: float) -> int:
     """Samples covering every kernel voxel's echoes on every element and angle, plus the pulse."""
     half_aperture = (setup.elements - 1) / 2 * bti.PITCH_M
     kernel_half = setup.kernel / 2 * bti.PITCH_M * np.sqrt(2)
-    z = max(setup.depths_m) + bti.HALF_WINDOW * geom.c / (2 * geom.fs)
+    z = bti.depth_window(max(setup.depths_m), geom)[-1]
     steer = np.deg2rad(setup.max_angle_deg)
     latest = (z + kernel_half * np.sin(steer) + np.hypot(z, half_aperture + kernel_half)) / geom.c
     return int(np.ceil((latest - t_start) * geom.fs)) + int(np.ceil(8 * bti.SIGMA_T * geom.fs))
@@ -216,10 +189,9 @@ def record_length(setup: Setup, geom: RCAGeometry, t_start: float) -> int:
 
 def kernel_points(geom: RCAGeometry, index: NDArray[np.intp], depth: float) -> tuple[NDArray[np.float64], int]:
     """``(x, z, y)`` points of a kernel, lateral-major then depth, and its depth-window length."""
-    window = depth + np.arange(-bti.HALF_WINDOW, bti.HALF_WINDOW + 1) * geom.c / (2 * geom.fs)
-    x, y = np.asarray(geom.x_el)[index], np.asarray(geom.y_el)[index]
-    gx, gy, gz = np.meshgrid(x, y, window, indexing="ij")
-    return np.column_stack([gx.ravel(), gz.ravel(), gy.ravel()]), len(window)
+    x, z, y = kernel_grid(geom, index, index, bti.depth_window(depth, geom))
+    gx, gy, gz = np.meshgrid(x, y, z, indexing="ij")
+    return np.column_stack([gx.ravel(), gz.ravel(), gy.ravel()]), len(z)
 
 
 def _row(scenario: Scenario, depth: float, method: str, theta: float, anisotropy: float, seconds: float) -> dict:
@@ -289,7 +261,7 @@ def _rotated_linear(
 ) -> tuple[NDArray[np.float64], float]:
     """Coherence factor at each probe direction and kernel depth, and processing seconds."""
     line = np.asarray(geom.x_el)[index]  # The kernel's x positions, in the probe's imaging plane.
-    deepest = max(setup.depths_m) + bti.HALF_WINDOW * geom.c / (2 * geom.fs)
+    deepest = bti.depth_window(max(setup.depths_m), geom)[-1]
     all_elements = np.asarray(geom.x_el)
     elements = all_elements[
         np.abs(all_elements) <= np.abs(line).max() + deepest / (2 * setup.fnumber_linear) + bti.PITCH_M
@@ -313,7 +285,7 @@ def _rotated_linear(
         )
         start = time.perf_counter()
         for k, depth in enumerate(setup.depths_m):
-            window = depth + np.arange(-bti.HALF_WINDOW, bti.HALF_WINDOW + 1) * geom.c / (2 * geom.fs)
+            window = bti.depth_window(depth, geom)
             u, z = (grid.ravel() for grid in np.meshgrid(line, window, indexing="ij"))
             delayed = base.delay_per_angle(
                 data, setup.angles, t_start, u, u, z, elements, geom, elevation=np.zeros_like(u)
@@ -341,8 +313,7 @@ def evaluate(
         )
         for config in ("RC", "CR")
     )
-    first = setup.elements // 2 - setup.kernel // 2
-    index = np.arange(first, first + setup.kernel)
+    index = bti.central_kernel(setup.elements, setup.kernel)
     kernels = [kernel_points(geom, index, depth) for depth in setup.depths_m]
     rows = []
     for depth, (points, window) in zip(setup.depths_m, kernels, strict=True):
@@ -577,16 +548,18 @@ def main(argv: list[str] | None = None) -> dict:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--elements", type=_positive, default=Setup.elements, help="Elements per aperture.")
     parser.add_argument("--angles", type=_positive, default=Setup.angle_count, help="Plane waves over +-15 degrees.")
-    parser.add_argument("--fibers", type=_positive, default=Setup.fibers)
-    parser.add_argument("--subaperture", type=_positive, default=Setup.subaperture)
+    parser.add_argument("--fibers", type=_positive, default=Setup.fibers, help="Fibers per phantom.")
+    parser.add_argument("--subaperture", type=_positive, default=Setup.subaperture, help="Odd sub-aperture size.")
     parser.add_argument("--directions", type=_positive, default=Setup.directions, help="Rotations over 180 degrees.")
     parser.add_argument("--groups", type=_positive, default=Setup.groups, help="Sub-plane-wave groups (Chen & Li).")
     parser.add_argument("--sweep", type=float, nargs="*", default=list(DEFAULT_SWEEP), help="Sweep orientations.")
-    parser.add_argument("--depths", type=float, nargs="*", default=[d * 1e3 for d in Setup.depths_m], help="mm.")
+    parser.add_argument(
+        "--depths", type=float, nargs="*", default=[d * 1e3 for d in Setup.depths_m], help="Kernel depths in mm."
+    )
     parser.add_argument("--no-extras", action="store_true", help="Sweep phantoms only.")
     parser.add_argument("--no-references", action="store_true", help="Skip the rotated probes (the slow part).")
     parser.add_argument("--cuda", action="store_true", help="Time Cross-BTI with the CUDA delay kernel.")
-    parser.add_argument("--seed", type=int, default=Setup.seed)
+    parser.add_argument("--seed", type=int, default=Setup.seed, help="Seed of the phantoms and noise.")
     parser.add_argument("--output", type=Path, help="Write the report as JSON.")
     args = parser.parse_args(argv)
     if args.subaperture % 2 == 0 or args.subaperture > args.elements:

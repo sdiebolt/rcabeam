@@ -12,7 +12,6 @@ function simulate_chunk(params_file, jobs, out_dir)
 % in time without changing their carrier phase.
 
 P = load(params_file);
-P.n_elements = double(P.n_elements);
 addpath(char(P.field_ii_dir));
 field_init(-1);
 set_field('c', P.c);
@@ -38,7 +37,7 @@ if ~exist(out_dir, 'dir'), mkdir(out_dir); end
 axis_unit = P.axis(:)' / norm(P.axis);
 for job = jobs(:)'
     file = fullfile(out_dir, sprintf('tx_%05d.mat', job));
-    if exist(file, 'file'), continue; end
+    if exist(file, 'file'), continue; end   % Python checks that existing files used the same parameters.
     points = P.points; amplitudes = P.amplitudes(:);
     if isfield(P, 'first')   % Jobs may cover a subset of the scatterers, so a large static phantom can be split.
         subset = P.first(job):P.last(job);

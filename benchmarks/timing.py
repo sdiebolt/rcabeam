@@ -5,36 +5,51 @@ from pathlib import Path
 
 from rich.console import Console
 
-from benchmarks.cli import save_report, workload, workload_parser
+from benchmarks.common import save_report, workload, workload_parser
 from benchmarks.report import build_report, compare, load, render
 from support import probe
 
 SUITES = ("pipeline", "xdoppler-rc-fmas", "st-sw", "dmas")
+# Real-time goal: one 200-frame ensemble at 500 Hz must be processed before the next one.
+TARGETS = {"frames": 200, "prf_hz": 500, "budget_ms": 400}
 
 
 def main(argv=None):
-    """Validate options before importing GPU suites; write one aggregate report."""
+    """Run every suite, or compare two saved reports, and print the result.
+
+    Arguments are validated before the GPU modules are imported.
+
+    Parameters
+    ----------
+    argv : list of str, optional
+        Command-line arguments; defaults to ``sys.argv``.
+
+    Returns
+    -------
+    dict or None
+        The report, or None with ``--compare``.
+    """
     parser = workload_parser(__doc__)
     parser.add_argument(
         "--interpolation",
         choices=("nearest", "linear", "cubic"),
         default="linear",
-        help="Fast-time interpolation of XDoppler, RC-FMAS, St-SW and DMAS (OPW and hybrid DMAS use linear)",
+        help="fast-time interpolation; OPW and hybrid DMAS always use linear (default: linear)",
     )
     parser.add_argument(
         "--sampling-mode",
         choices=tuple(probe.SAMPLING_MODES),
         default=probe.DEFAULT_MODE,
-        help="Verasonics IQ sampling mode of the RC15gV probe: BS100BW is 15 MS/s, NS200BW is 30 MS/s",
+        help=f"Verasonics IQ sampling mode: BS100BW is 15 MS/s, NS200BW 30 MS/s (default: {probe.DEFAULT_MODE})",
     )
     parser.add_argument(
         "--compare",
         nargs=2,
         type=Path,
         metavar=("BEFORE", "AFTER"),
-        help="Compare two saved reports (from --output) instead of running a benchmark",
+        help="compare two reports saved with --output instead of running",
     )
-    parser.add_argument("--dmas-frame-chunk", type=int, default=128, help="Frames per hybrid DMAS batch (default: 128)")
+    parser.add_argument("--dmas-frame-chunk", type=int, default=128, help="frames per hybrid DMAS batch (default: 128)")
     args = parser.parse_args(argv)
     if args.compare:
         try:
@@ -43,37 +58,27 @@ def main(argv=None):
         except (OSError, ValueError) as error:  # ValueError includes malformed JSON.
             parser.error(str(error))
         return None
-    common, filtered = workload(parser, args)
-    common, filtered = (dict(d, sampling_mode=args.sampling_mode) for d in (common, filtered))
+    options = workload(parser, args) | dict(sampling_mode=args.sampling_mode)
     if args.angles < 2:
         parser.error("St-SW requires at least two angles")
     if args.dmas_frame_chunk < 1:
         parser.error("The DMAS frame chunk must be positive")
 
-    report = {
-        "suites": {},
-        "targets": {"frames": 200, "prf_hz": 500, "budget_ms": 400},
+    # Imported only now so that --help and argument errors work without a GPU.
+    families = importlib.import_module("benchmarks.families")
+    suites = {
+        suite: families.run(
+            family=suite, **options, interpolation=args.interpolation, frame_chunk=args.dmas_frame_chunk
+        )
+        for suite in SUITES
     }
-    for suite in SUITES:
-        if suite == "pipeline":
-            result = importlib.import_module("benchmarks.opw_pipeline").run(**filtered)
-        else:
-            options = dict(family=suite, **filtered, interpolation=args.interpolation)
-            if suite == "dmas":
-                options["frame_chunk"] = args.dmas_frame_chunk
-            result = importlib.import_module("benchmarks.families").run(**options)
-        report["suites"][suite] = result
-    suites = report["suites"]
-    shape = suites.get("pipeline", {}).get("grid")
-    description = dict(
-        common,
-        rank_start=filtered["rank_start"],
-        rank_stop=filtered["rank_stop"],
+    shape = suites["pipeline"].get("grid")
+    description = options | dict(
         interpolation=args.interpolation,
         dmas_frame_chunk=args.dmas_frame_chunk,
         grid_shape=" x ".join(map(str, shape)) if shape else f"{args.grid} lateral",
     )
-    report = build_report(suites, description, report["targets"])
+    report = build_report(suites, description, TARGETS)
     render(Console(), report)
     save_report(report, args.output)
     return report

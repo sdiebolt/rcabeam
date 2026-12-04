@@ -16,9 +16,8 @@ temporal_basis = gpu_clutter.temporal_basis
 @pytest.mark.parametrize("method", ["svd", "gram"])
 @pytest.mark.parametrize("shape", [(7,), (3, 7), (19, 6), (2, 4, 6), (2, 1)])
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-def test_gpu_reference_parity(method, shape, dtype):
-    rng = np.random.default_rng(8)
-    host = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(dtype)
+def test_gpu_reference_parity(method, shape, dtype, random_iq):
+    host = random_iq(np.random.default_rng(8), shape, dtype)
     iq = cp.asarray(host)
     original = iq.copy()
     timings = {}
@@ -41,11 +40,8 @@ def test_gpu_reference_parity(method, shape, dtype):
 
 
 @pytest.mark.parametrize("method", ["svd", "gram"])
-def test_shared_rc_cr_and_weak_band(method):
-    rng = np.random.default_rng(19)
-    left, _ = np.linalg.qr(rng.normal(size=(24, 6)) + 1j * rng.normal(size=(24, 6)))
-    right, _ = np.linalg.qr(rng.normal(size=(6, 6)) + 1j * rng.normal(size=(6, 6)))
-    host = (left * np.array([1e4, 2, 1, 0.3, 0.1, 0.01])) @ right.conj().T
+def test_shared_rc_cr_and_weak_band(method, matrix_with_spectrum):
+    host, _, _ = matrix_with_spectrum(np.array([1e4, 2, 1, 0.3, 0.1, 0.01]), rows=24, seed=19)
     pair = (cp.asarray(host[:12].reshape(3, 4, 6)), cp.asarray(host[12:].reshape(2, 6, 6)))
     actual = svd_clutter_filter(pair, rank_start=1, rank_stop=5, method=method)
     expected = reference_filter(host, rank_start=1, rank_stop=5)
@@ -93,9 +89,8 @@ def test_solver_failure_propagates(monkeypatch, precision, routine):
 
 
 @pytest.mark.parametrize("start,stop,modes", [(2, 200, 2), (2, 5, 3), (0, 200, 0), (0, 0, 0), (200, 200, 0)])
-def test_smaller_projector_and_power_without_full_output(monkeypatch, start, stop, modes):
-    rng = np.random.default_rng(12)
-    host = rng.normal(size=(17, 200)) + 1j * rng.normal(size=(17, 200))
+def test_smaller_projector_and_power_without_full_output(monkeypatch, start, stop, modes, random_iq):
+    host = random_iq(np.random.default_rng(12), (17, 200), complex)
     iq = cp.asarray(host)
     basis = cp.eye(200, dtype=complex)
     observed = []
@@ -166,11 +161,8 @@ def test_residual_power_does_not_subtract_large_energies():
     np.testing.assert_allclose(cp.asnumpy(actual), [0.25], atol=1e-14)
 
 
-def test_gram64_can_lose_weak_modes_despite_finite_scaled_input():
-    rng = np.random.default_rng(17)
-    u, _ = np.linalg.qr(rng.normal(size=(24, 6)) + 1j * rng.normal(size=(24, 6)))
-    v, _ = np.linalg.qr(rng.normal(size=(6, 6)) + 1j * rng.normal(size=(6, 6)))
-    host = (u * np.array([1e5, 2, 1, 0.3, 0.1, 0.01])) @ v.conj().T
+def test_gram64_can_lose_weak_modes_despite_finite_scaled_input(matrix_with_spectrum):
+    host, _, _ = matrix_with_spectrum(np.array([1e5, 2, 1, 0.3, 0.1, 0.01]), rows=24, seed=17)
     expected = reference_filter(host, rank_start=1, rank_stop=5)
     precise = cp.asnumpy(svd_clutter_filter(cp.asarray(host), rank_start=1, rank_stop=5))
     approximate = cp.asnumpy(svd_clutter_filter(cp.asarray(host), rank_start=1, rank_stop=5, precision="complex64"))
@@ -195,9 +187,8 @@ def test_precision_is_explicit_and_no_automatic_fallback():
 
 @pytest.mark.parametrize("shape", [(3, 7), (19, 6), (2, 1)])
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-def test_svd64_reconstruction_and_basis(shape, dtype):
-    rng = np.random.default_rng(27)
-    host = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(dtype)
+def test_svd64_reconstruction_and_basis(shape, dtype, random_iq):
+    host = random_iq(np.random.default_rng(27), shape, dtype)
     # One shared decomposition, with noncontiguous inputs and both wide/tall cases.
     iq = cp.asarray(host[:, ::-1].copy())[:, ::-1]
     pair = (iq[:1], iq[1:])

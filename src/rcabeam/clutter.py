@@ -1,4 +1,4 @@
-"""Global temporal SVD clutter filtering: direct and Gram-EVD NumPy references."""
+"""Temporal SVD clutter filtering on the CPU."""
 
 from typing import Literal
 
@@ -8,6 +8,8 @@ from numpy.typing import NDArray
 from rcabeam.sim import RCAGeometry
 
 Solver = Literal["svd", "gram"]
+# Rows per block when accumulating or applying a temporal basis, to bound temporaries.
+_ROW_CHUNK = 16384
 
 
 def _matrix(iq: np.ndarray) -> np.ndarray:
@@ -29,8 +31,8 @@ def _basis(matrix: np.ndarray, method: Solver) -> tuple[np.ndarray, np.ndarray]:
         basis = vh.conj().T
     elif method == "gram":
         gram = np.zeros((frames, frames), dtype=np.complex128)
-        for start in range(0, len(matrix), 16384):
-            block = matrix[start : start + 16384].astype(np.complex128, copy=False)
+        for start in range(0, len(matrix), _ROW_CHUNK):
+            block = matrix[start : start + _ROW_CHUNK].astype(np.complex128, copy=False)
             gram += block.conj().T @ block
         if not np.isfinite(gram).all():
             raise np.linalg.LinAlgError("Nonfinite Gram matrix; rescale the IQ input")
@@ -48,19 +50,12 @@ def _basis(matrix: np.ndarray, method: Solver) -> tuple[np.ndarray, np.ndarray]:
 
 
 def temporal_basis(iq: np.ndarray, *, method: Solver = "svd") -> tuple[np.ndarray, np.ndarray]:
-    """Return descending singular values and full orthonormal temporal vectors V.
+    """Return the singular values and temporal singular vectors of IQ.
 
-    All axes except the last are flattened into rows. For T frames, the returned
-    arrays have shapes (T,) and (T, T), with zero singular values padded when
-    there are fewer rows than frames. Vectors are columns, not the rows of V^H.
-    No centering or temporal window is applied.
-
-    Both solvers use complex128 working precision. ``svd`` is the direct
-    reference; ``gram`` accumulates X^H X in bounded row chunks and uses Hermitian
-    EVD. Gram formation squares the condition number and can lose weak modes;
-    complex128 accumulation mitigates but does not eliminate this limitation.
-    Only roundoff-scale negative eigenvalues are clipped. These are CPU
-    references, not full-volume GPU performance implementations.
+    All axes but the last (frames) are flattened into rows. Nothing is centered or
+    windowed. Both solvers work in complex128 on the CPU. ``svd`` is exact;
+    ``gram`` diagonalizes ``X^H X``, which is cheaper for many rows but squares the
+    condition number, so very weak modes lose accuracy.
 
     Parameters
     ----------
@@ -72,7 +67,8 @@ def temporal_basis(iq: np.ndarray, *, method: Solver = "svd") -> tuple[np.ndarra
     Returns
     -------
     singular_values
-        Descending singular values, shape ``(T,)``.
+        Descending singular values, shape ``(T,)`` for ``T`` frames, zero-padded when
+        there are fewer rows than frames.
     basis
         Temporal singular vectors as columns, shape ``(T, T)``.
     """
@@ -95,18 +91,12 @@ def svd_clutter_filter(
     rank_stop: int | None = None,
     method: Solver = "svd",
 ) -> np.ndarray:
-    """Retain the zero-based temporal singular-vector interval [start, stop).
+    """Keep the temporal singular components ``rank_start`` to ``rank_stop`` of IQ.
 
-    ``rank_stop=None`` retains through T; an empty interval returns zero signal.
-    There is no automatic cutoff: low indices usually contain tissue but rank
-    alone does not establish tissue/blood identity. The returned filtered IQ has
-    the original shape/dtype and does not alias or modify the input. Compute PD
-    with ``power_doppler`` over the original frame count, not the retained ranks.
-
-    To filter RC and CR coherently with one basis in this reference, stack them
-    on a non-temporal axis before calling. Filtering them independently estimates
-    two different projectors. Channel-domain and beamformed-domain basis
-    estimation are also different filtering methods, not interchangeable results.
+    Ranks are zero-based and the interval is half-open. There is no automatic cutoff.
+    The input is not modified. Compute power Doppler from the result with
+    ``power_doppler``, which divides by the full frame count. To filter RC and CR
+    with one basis, stack them on a non-temporal axis first.
 
     Parameters
     ----------
@@ -116,6 +106,7 @@ def svd_clutter_filter(
         First retained singular vector.
     rank_stop
         End of the retained interval, exclusive. ``None`` retains through the last.
+        An empty interval returns zeros.
     method
         ``svd`` or ``gram``.
 
@@ -192,10 +183,11 @@ def fast_time_window(
         raise ValueError("config must be 'RC' or 'CR'")
     x, z, y = (np.asarray(axis, dtype=float) for axis in grid)
     angles = np.atleast_1d(np.asarray(angles, dtype=float))
-    t0 = float(np.min(np.broadcast_to(np.asarray(t_start, dtype=float), angles.shape)))
+    starts = np.broadcast_to(np.asarray(t_start, dtype=float), angles.shape)
     # RC transmits steered in y and receives on columns at x; CR is the reverse.
     steered, received, elements = (y, x, geom.x_el) if config == "RC" else (x, y, geom.y_el)
     zmin, zmax = float(z.min()), float(z.max())
+    # Transmit delays per angle, steered position and depth (zmin, zmax).
     transmit = (
         np.cos(angles)[:, None, None] * np.array([zmin, zmax])[None, None, :]
         + np.sin(angles)[:, None, None] * steered[None, :, None]
@@ -206,6 +198,9 @@ def fast_time_window(
     farthest = float(np.max(receive_offsets)) if receive_offsets.size else 0.0
     last_receive = np.sqrt(zmax**2 + farthest**2) / geom.c
     margin = 3 / geom.f_demod if pulse_margin is None else pulse_margin
-    start = max(int(np.floor((float(transmit[..., 0].min()) + zmin / geom.c - margin - t0) * geom.fs)), 0)
-    stop = min(int(np.ceil((float(transmit[..., 1].max()) + last_receive + margin - t0) * geom.fs)) + 1, n_samples)
+    # Each angle's samples start at its own t_start, so bound the sample index per angle.
+    first = np.min(transmit[..., 0].min(axis=1) - starts) + zmin / geom.c - margin
+    last = np.max(transmit[..., 1].max(axis=1) - starts) + last_receive + margin
+    start = max(int(np.floor(first * geom.fs)), 0)
+    stop = min(int(np.ceil(last * geom.fs)) + 1, n_samples)
     return slice(start, stop)

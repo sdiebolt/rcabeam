@@ -35,6 +35,7 @@ extern "C" __global__ void spline(
                                        scale(second[base + (nz - 3) * stride], -1));
 }
 
+// Cubic spline value of an angle table at a fractional position; zero outside.
 __device__ float2 lookup(const float2 *p, const float2 *second, size_t lateral,
                          int angle, int frame, int na, int nz, int chunk, float position) {
   int i = (int)floorf(position);
@@ -61,9 +62,9 @@ __device__ float2 sample(const float2 *raw, float pos, int ns, int nt, int t) {
   return lerp2(raw[i * nt + t], raw[min(i + 1, ns - 1) * nt + t], pos - i);
 }
 
-// C(q) sums over steering angles before interpolating the receive excess delay.
-// A(s) sums over the active aperture before interpolating the steering offset.
-// All table entries are in demodulated IQ. The other carrier rotation is exact.
+// Channel table C(q): sums over steering angles, sampled along the receive
+// excess delay. Each table applies the carrier phase of the delay it sums over;
+// finish_hybrid applies the other delay's phase exactly.
 extern "C" __global__ void channel_table(const float2 *raw, const float4 *tx,
                                          float2 *out, int ns, int nc, int na,
                                          int nt, int nl, int zfirst, int nk,
@@ -90,8 +91,7 @@ __device__ float2 table_value(const float2 *p, int row, int nk, int nt, int t,
   return lerp2(p[0], p[nt], position - i);
 }
 
-// Four local samples give a Catmull-Rom interpolant. At the two table
-// boundaries retain the linear interpolant.
+// Catmull-Rom interpolation from four samples; linear at the table edges.
 __device__ float2 cubic_table(const float2 *p, int row, int nk, int nt, int t,
                               float position) {
   int i = (int)position;
@@ -139,6 +139,8 @@ __device__ void store_power(float *out, int voxel, float p, int nt) {
     atomicAdd(out + voxel, p / nt);
 }
 
+// Angle table A(s): sums over the active aperture, sampled along the steering
+// offset.
 extern "C" __global__ void angle_plane(const float2 *raw, const float4 *rx,
                                        const float *tx, float2 *out, int nk,
                                        int nc, int na, int ns, int nt) {
@@ -158,6 +160,10 @@ extern "C" __global__ void angle_plane(const float2 *raw, const float4 *rx,
   out[(size_t)point * nt + t] = sum;
 }
 
+// DMAS-CCF-ACF power per voxel and frame from the channel tables (c0, c1) and
+// the angle tables (a0, a1, with spline second derivatives), averaged over
+// frames into out (nx, nz, ny). cubic picks Catmull-Rom over linear lookup in
+// the channel tables.
 extern "C" __global__ void
 finish_hybrid(const float2 *c0, const float2 *c1, const float2 *a0,
               const float2 *a1, const float2 *second0, const float2 *second1,

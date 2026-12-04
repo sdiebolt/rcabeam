@@ -22,20 +22,25 @@ def test_signed_sqrt_handles_zero() -> None:
     np.testing.assert_allclose(y[1:] * np.abs(y[1:]), x[1:])
 
 
-def test_rc_fmas_matches_bruteforce() -> None:
+def test_signed_sqrt_is_multiplicative(random_iq) -> None:
+    """sgnsqrt(a conj(b)) = sgnsqrt(a) conj(sgnsqrt(b)), so FMAS factorizes over angle pairs."""
+    rng = np.random.default_rng(0)
+    a, b = random_iq(rng, (3, 4, 5), complex), random_iq(rng, (3, 4, 5), complex)
+    np.testing.assert_allclose(signed_sqrt(a * np.conj(b)), signed_sqrt(a) * np.conj(signed_sqrt(b)))
+
+
+def test_rc_fmas_matches_bruteforce(random_iq) -> None:
     """Factorized RC-FMAS matches the literal double sum."""
-    rng = np.random.default_rng(3)
-    iq = (rng.standard_normal((2, 3, 4, 6, 5)) + 1j * rng.standard_normal((2, 3, 4, 6, 5))).astype(np.complex64)
+    iq = random_iq(np.random.default_rng(3), (2, 3, 4, 6, 5))
     rc_idx = np.array([0, 1, 2])
     cr_idx = np.array([3, 4, 5])
     np.testing.assert_allclose(rc_fmas(iq, rc_idx, cr_idx), _rc_fmas_bruteforce(iq, rc_idx, cr_idx), rtol=1e-5)
 
 
-def test_rc_fmas_pd_is_mean_power() -> None:
+def test_rc_fmas_pd_is_mean_power(random_iq) -> None:
     """RC-FMAS PD is slow-time mean power."""
-    rng = np.random.default_rng(4)
-    iq = (rng.standard_normal((3, 4, 6, 5)) + 1j * rng.standard_normal((3, 4, 6, 5))).astype(np.complex64)
+    iq = random_iq(np.random.default_rng(4), (3, 4, 6, 5))
     rc_idx = np.array([0, 1, 2])
     cr_idx = np.array([3, 4, 5])
     expected = np.mean(np.abs(rc_fmas(iq, rc_idx, cr_idx)) ** 2, axis=-1)
-    np.testing.assert_allclose(rc_fmas_pd(iq, rc_idx, cr_idx), expected, rtol=1e-5)
+    np.testing.assert_allclose(rc_fmas_pd(iq, rc_idx, cr_idx, use_cuda=False), expected, rtol=1e-5)

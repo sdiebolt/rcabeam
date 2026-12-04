@@ -1,4 +1,4 @@
-"""Reusable OPW buffers on a single CUDA device (requires the `gpu` extra)."""
+"""Reusable GPU buffers for repeated OPW reconstructions (requires the `gpu` extra)."""
 
 from __future__ import annotations
 
@@ -10,42 +10,51 @@ import numpy as np
 from numpy.typing import NDArray
 
 from rcabeam.ensemble import IQStorage, opw_voxel_order
-from rcabeam.sim import Interpolation, RCAGeometry, _scan_coords, check_interpolation
+from rcabeam.sim import Interpolation, RCAGeometry, _fnumber_arg, _scan_coords, _starts, check_interpolation
+
+# Voxels per tile of the geometry scratch buffer; must match `tile` in bindings/python.cpp (opw_from_packed).
+_GEOMETRY_TILE = 16384
 
 
 class OpwWorkspace:
-    """Own fixed-shape packed channels, scratch and GPU IQ/power outputs.
+    """GPU buffers to reconstruct OPW IQ and power for a fixed acquisition and grid.
+
+    Allocate once, then for each ensemble call `pack` (or `pack_int16`) and
+    `reconstruct`. Geometry is copied at construction; make a new workspace when
+    it changes.
 
     Parameters
     ----------
     channel_shape
-        Nonempty `(samples, channels, angles, frames)`; samples must be >=2.
-    angles, t_start
-        Steering angles and scalar/per-angle sample starts, in radians/seconds.
-    grid, geom
-        Cartesian `(x, z, y)` coordinate vectors and RCA geometry. Metadata is
-        copied at construction; create a new workspace when geometry changes.
+        `(samples, channels, angles, frames)` of the RC and CR inputs, samples >= 2.
+    angles
+        Steering angles in radians.
+    t_start
+        First sample time in seconds, scalar or one value per angle.
+    grid
+        Coordinate vectors `(x, z, y)` in meters.
+    geom
+        RCA geometry.
     iq_storage
-        Packed sample storage. FP16 is lossy; arithmetic and output stay FP32.
+        Precision of the packed samples. `float16` halves their memory but rounds
+        them; arithmetic and outputs stay float32.
     spatial_order
-        Traverse lateral patches and restore canonical IQ/power on the GPU.
-        Allocates an additional full IQ buffer. Default keeps canonical traversal.
+        Visit voxels in small lateral patches, which can be faster, and restore
+        the usual order afterwards. Costs one more IQ buffer.
     interpolation
-        Fast-time interpolation: `nearest`, `linear` (default) or `cubic` (Catmull-Rom).
+        Fast-time interpolation: `nearest`, `linear` or `cubic` (Catmull-Rom).
 
     Raises
     ------
     ValueError
-        Shapes, geometry, precision, device or current stream are invalid.
+        Shapes, geometry, storage, device or current stream are invalid.
 
     Notes
     -----
-    Calls are synchronous and serialized per workspace, on the default CUDA
-    stream and construction device. `reconstruct` returns borrowed CuPy output,
-    overwritten on the next call; copy it to retain a previous ensemble.
-    Inputs must already be complex64 CUDA IQ, not RF. The workspace retains no
-    reference to source arrays after `pack` completes. No raw upload or RF
-    demodulation is performed. `power` is unfiltered, not a complete fUSI pipeline.
+    Calls are synchronous, serialized, and must run on the construction device
+    and the default CUDA stream. `reconstruct` and `power` return the
+    workspace's own buffers, which the next reconstruction overwrites: copy them
+    to keep them. `power` is not clutter filtered.
     """
 
     def __init__(
@@ -74,10 +83,10 @@ class OpwWorkspace:
             raise ValueError("Geometry must match channel/angle dimensions")
         if len(grid) != 3 or any(np.ndim(axis) != 1 or not len(axis) for axis in grid):
             raise ValueError("Grid axes must be nonempty coordinate vectors")
-        starts = np.broadcast_to(np.asarray(t_start, dtype=np.float32), (na,))
+        starts = _starts(t_start, na)
         scan = _scan_coords(grid)
         vectors = [np.asarray(v, dtype=np.float32) for v in (geom.x_el, geom.y_el, angles, starts)]
-        fn = -1.0 if geom.fnumber is None else geom.fnumber
+        fn = _fnumber_arg(geom)
         constants = np.asarray([geom.c, geom.fs, geom.f_demod, fn], dtype=np.float32)
         if not all(np.isfinite(v).all() for v in (scan, *vectors, constants)) or min(constants[:2]) <= 0:
             raise ValueError("Geometry must be finite with positive sound speed/sampling frequency")
@@ -104,7 +113,7 @@ class OpwWorkspace:
         size = ns * nc * na * nt * (4 if self._half else 8)
         self._rc, self._cr = cp.empty(size, cp.uint8), cp.empty(size, cp.uint8)
         self._range_error = cp.empty(1, cp.int32)
-        self._geometry = cp.empty(2 * min(nv, 16384) * (nc + na) * 16, cp.uint8)
+        self._geometry = cp.empty(2 * min(nv, _GEOMETRY_TILE) * (nc + na) * 16, cp.uint8)
         self._pd = cp.empty((nv, 2), cp.float32)
         self._signal = cp.empty((nv, nt), cp.complex64)
         self._canonical_pd = cp.empty_like(self._pd) if spatial_order else self._pd
@@ -120,17 +129,17 @@ class OpwWorkspace:
 
     @property
     def power(self) -> cp.ndarray:
-        """Return borrowed canonical unfiltered power after valid reconstruction.
+        """Unfiltered power of the last reconstruction.
 
         Returns
         -------
         cupy.ndarray
-            Float32 power, overwritten by the next reconstruction.
+            Float32 `(nx, nz, ny)` power, overwritten by the next reconstruction.
 
         Raises
         ------
         RuntimeError
-            No valid reconstruction has completed since the latest pack attempt.
+            No reconstruction has completed since the last `pack`.
         """
         with self._lock:
             if not self._has_output:
@@ -138,20 +147,20 @@ class OpwWorkspace:
             return self._canonical_pd[:, 0].reshape(self._shape)
 
     def pack(self, rc: cp.ndarray, cr: cp.ndarray) -> None:
-        """Synchronously copy GPU IQ into owned packed buffers, invalidating output.
+        """Copy RC and CR channel IQ into the workspace.
 
         Parameters
         ----------
         rc, cr
-            Contiguous complex64 CuPy arrays matching `channel_shape` on the
-            construction device. Producer work must be complete/ordered on the
-            default stream. Values are converted during packing if FP16 is used.
+            Contiguous complex64 CuPy arrays of shape `channel_shape`, on the
+            construction device and ready on the default stream.
 
         Raises
         ------
         ValueError
-            Inputs, device/stream or FP16 range are invalid. Reconstruction
-            remains disabled after any failed pack; old packed data is not reused.
+            Inputs, device or stream are invalid, or values overflow float16
+            storage. After a failed pack, `reconstruct` raises until the next
+            successful one.
         """
         from rcabeam._cuda_impl import pack_opw_channels
 
@@ -168,24 +177,21 @@ class OpwWorkspace:
             self._ready = True
 
     def pack_int16(self, rc: cp.ndarray, cr: cp.ndarray) -> None:
-        """Synchronously convert interleaved int16 (I, Q) into the packed buffers.
+        """Copy interleaved int16 `(I, Q)` channels into the workspace as `I - jQ`.
 
-        Writes `I - jQ`, the Verasonics convention, so int16 acquisitions can be copied to
-        the GPU at half the size of complex64 and converted there. I and Q are taken as
-        simultaneous; see `rcabeam.iq` for the Verasonics caveat.
+        int16 data is half the size of complex64 to copy to the GPU. The sign of Q
+        follows the Verasonics convention; see `rcabeam.iq`.
 
         Parameters
         ----------
         rc, cr
-            Contiguous int16 CuPy arrays shaped `(samples, channels, angles, frames, 2)` with
-            `(I, Q)` on the last axis, on the construction device. Producer work must be
-            complete/ordered on the default stream.
+            Contiguous int16 CuPy arrays shaped `(samples, channels, angles, frames, 2)`,
+            on the construction device and ready on the default stream.
 
         Raises
         ------
         ValueError
-            Inputs, device/stream or storage are invalid. Reconstruction remains disabled
-            after any failed pack.
+            Inputs, device or stream are invalid, or the storage is float16.
         """
         from rcabeam._cuda_impl import pack_opw_channels_int16
 
@@ -210,18 +216,17 @@ class OpwWorkspace:
             self._ready = True
 
     def reconstruct(self) -> cp.ndarray:
-        """Reconstruct packed IQ without allocation, raw H2D or output D2H.
+        """Beamform the packed channels into OPW IQ, without allocating.
 
         Returns
         -------
         cupy.ndarray
-            Borrowed canonical complex64 `(nx, nz, ny, frames)` IQ. All work is
-            complete on return; the next reconstruction overwrites this buffer.
+            Complex64 `(nx, nz, ny, frames)` IQ, overwritten by the next call.
 
         Raises
         ------
         RuntimeError
-            No successful `pack` has completed, or CUDA reconstruction fails.
+            No `pack` has succeeded, or the CUDA reconstruction fails.
         ValueError
             The current device or stream differs from the workspace context.
         """

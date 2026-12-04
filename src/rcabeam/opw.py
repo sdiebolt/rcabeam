@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from rcabeam.sim import _cuda_function
+
 
 def opw_numpy(iq: np.ndarray) -> np.ndarray:
     """Compound OPW per-angle RCA IQ volumes with NumPy.
@@ -39,11 +41,8 @@ def opw(iq: np.ndarray, *, use_cuda: bool = True) -> np.ndarray:
     arr = np.ascontiguousarray(iq, dtype=np.complex64)
     if arr.ndim < 2:
         raise ValueError("iq must have at least angle and frame axes")
-    if not use_cuda:
-        return opw_numpy(arr)
-    try:
-        from rcabeam._cuda_impl import opw as cuda_opw
-    except ImportError:
+    cuda_opw = _cuda_function("opw") if use_cuda else None
+    if cuda_opw is None:
         return opw_numpy(arr)
 
     flat = arr.reshape((-1, arr.shape[-2], arr.shape[-1]))

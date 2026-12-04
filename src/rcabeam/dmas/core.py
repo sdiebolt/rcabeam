@@ -9,7 +9,10 @@ from rcabeam.sim import RCAGeometry, delay_rca_channel_data
 
 
 def dmas_bruteforce(s: np.ndarray) -> np.ndarray:
-    """Compute literal DMAS Eq. 6 for testing.
+    """Compute DMAS from its pairwise definition, for testing.
+
+    Sums ``2 Re(r_i conj(r_j))`` over channel pairs ``i < j``, with ``r`` the
+    signed square root of ``s``.
 
     Parameters
     ----------
@@ -39,16 +42,12 @@ def dmas_ccf_acf_core(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Compute voxel-wise DMAS, CCF, and ACF terms.
 
-    The CCF is not the paper's coherence factor. With ``N`` channels it is
-    ``max(CF - 1/N, 0)``, where ``CF = |sum s|^2 / (N sum |s|^2)`` is the usual
-    coherence factor of the signed-square-root signals (Eq. 4 of Zhang et al. 2026
-    with ``2N`` the total channel count). The ``1/N`` term is the diagonal that DMAS
-    leaves out, so ``w_ccf * y_dmas`` is zero wherever the channels are incoherent
-    instead of keeping the floor of ``1/N``. ``ccf_norm`` is the number of channels
-    inside the F-number limited aperture, which keeps ``w_ccf`` close to 1 on a
-    focused target at every depth; normalizing by all channels would scale it with
-    the aperture. On a noiseless point target the two agree to within 0.5 dB in the
-    main lobe, and this form has the lower off-axis level.
+    The CCF is ``max(CF - 1/N, 0)``, where ``CF = |sum r|^2 / (N sum |r|^2)`` is the
+    coherence factor of the signed-square-root channels ``r`` and ``N`` their
+    count. Subtracting ``1/N`` removes the diagonal terms that DMAS leaves out, so
+    ``w_ccf * y_dmas`` is near zero on incoherent channels. Passing the number of
+    channels inside the F-number aperture as ``ccf_norm`` keeps ``w_ccf`` near 1
+    on a focused target at every depth.
 
     Parameters
     ----------
@@ -119,9 +118,9 @@ def dmas_ccf_acf_frame(
     angles_cr
         CR steering angles in radians.
     t0_rc
-        RC first sample time.
+        RC first sample time in seconds, scalar or one value per angle.
     t0_cr
-        CR first sample time.
+        CR first sample time in seconds, scalar or one value per angle.
     grid
         Coordinate vectors `(x, z, y)` in meters.
     geom

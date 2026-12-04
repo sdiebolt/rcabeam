@@ -6,6 +6,7 @@ turns it into the IQ data each Verasonics sampling mode would deliver. Field II 
 repository: download it from https://field-ii.dk and point ``FIELD_II_DIR`` at it.
 """
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -67,10 +68,11 @@ class Ball:
 
 @dataclass(frozen=True)
 class Tissue:
-    """Static scatterers filling a box around the ball, except inside the ball itself (the lumen).
+    """Scatterers filling a box around the ball, except inside it, either static or pulsating rigidly along z.
 
-    ``amplitude`` is the standard deviation of the Gaussian scatterer amplitudes, against 1 for the ball; with the default
-    density the tissue echo is about 27 dB above the ball's.
+    ``amplitude`` is the standard deviation of the Gaussian scatterer amplitudes, against 1 for the ball. With the
+    defaults, a unit volume of tissue echoes about 27 dB more than a unit volume of ball; summed over the whole box, the
+    tissue RF power is about 43 dB above the ball's.
     """
 
     half_extent: tuple[float, float, float] = (3e-3, 3e-3, 3e-3)  # Around the ball center, in x, y and z.
@@ -109,8 +111,7 @@ class Sequence:
 
     angles_deg: tuple[float, ...] = tuple(float(a) for a in np.linspace(-8.0, 8.0, 16))
     frames: int = 200
-    prf_hz: float = 500.0  # Frame (volume) rate; sets the Doppler Nyquist velocity.
-    tx_prf_hz: float | None = None  # Transmission rate inside a frame; None fires all of a frame at once.
+    prf_hz: float = 500.0  # Frame (volume) rate; every transmission of a frame fires at the same instant.
     # Impulse response: a Gaussian of width ``impulse_width`` / f0 modulated at ``impulse_hz``. These values give
     # a pulse-echo spectrum of 9.9-21.3 MHz at -6 dB (about the probe's 80% bandwidth) centred near 15 MHz;
     # Field II's element response pulls the spectrum down, so the carrier sits above f0.
@@ -128,7 +129,7 @@ class Sequence:
             np.arange(self.frames), np.arange(len(self.angles_deg)), [1, 2], indexing="ij"
         )
         frame, angle, config = (v.ravel() for v in (frame, angle, config))
-        return config, angle + 1, frame, self.time(frame, angle, config)
+        return config, angle + 1, frame, frame / self.prf_hz
 
     def tx_offsets(self, c=SOUND_SPEED):
         """Per-angle transmit offset in seconds: the smallest whole number of carrier periods keeping delays positive."""
@@ -147,11 +148,6 @@ class Sequence:
         """Per-angle time of the first RF sample on the geometric time-of-flight axis that rcabeam assumes."""
         return t_start - self.pulse_lag() - self.tx_offsets()
 
-    def time(self, frame, angle, config):
-        """Time of a transmission: its frame, plus its position in the frame when ``tx_prf_hz`` is set (zero-based angle)."""
-        order = angle * 2 + (config - 1)
-        return frame / self.prf_hz + (0.0 if self.tx_prf_hz is None else order / self.tx_prf_hz)
-
     def window(self, ball, c=SOUND_SPEED):
         """First-sample time (a whole number of carrier periods) and sample count that cover the ball's echoes."""
         margin = 1.5e-6
@@ -166,15 +162,38 @@ class Sequence:
 
 
 def field_ii_dir():
-    path = Path(os.environ.get("FIELD_II_DIR", Path.home() / "Documents/Work/field_ii"))
+    """Return the Field II folder named by the ``FIELD_II_DIR`` environment variable."""
+    if "FIELD_II_DIR" not in os.environ:
+        raise FileNotFoundError("Set FIELD_II_DIR to the Field II folder (download it from https://field-ii.dk)")
+    path = Path(os.environ["FIELD_II_DIR"])
     if not (path / "Mat_field.mexa64").exists():
-        raise FileNotFoundError(f"Field II not found in {path}; download it from field-ii.dk and set FIELD_II_DIR")
+        raise FileNotFoundError(f"Field II not found in {path}; download it from https://field-ii.dk")
     return path
+
+
+def _check_parameters(params, work_dir, out_name):
+    """Refuse to add to ``work_dir/out_name`` results simulated with other parameters.
+
+    MATLAB workers skip transmissions whose file exists, so a run with another seed or sequence in the same folder
+    would otherwise mix the two. A hash of the parameters is kept next to the results.
+    """
+    digest = hashlib.sha256()
+    for key in sorted(params):
+        if key != "field_ii_dir":
+            digest.update(key.encode() + np.ascontiguousarray(params[key], dtype=float).tobytes())
+    stamp = work_dir / f"{out_name}.sha256"
+    has_results = any((work_dir / out_name).glob("tx_*.mat"))
+    if has_results and (not stamp.exists() or stamp.read_text() != digest.hexdigest()):
+        raise FileExistsError(
+            f"{work_dir / out_name} holds results simulated with other parameters; "
+            "delete it or choose another --work-dir (or --name for tissue)"
+        )
+    stamp.write_text(digest.hexdigest())
 
 
 def _launch(work_dir, params_name, total, out_name, workers, matlab):
     """Start MATLAB workers on the interleaved jobs of a parameter file; stop each once its marker file appears."""
-    matlab = matlab or shutil.which("matlab") or os.environ.get("MATLAB_BIN")
+    matlab = matlab or os.environ.get("MATLAB_BIN") or shutil.which("matlab")
     if not matlab:
         raise FileNotFoundError("MATLAB not found; put it on PATH or set MATLAB_BIN")
     out_dir = work_dir / out_name
@@ -182,12 +201,13 @@ def _launch(work_dir, params_name, total, out_name, workers, matlab):
     processes = []
     for worker in range(workers):
         jobs = np.arange(worker + 1, total + 1, workers)
-        # A job list as a MATLAB expression; `done` markers are named by each worker's first job.
-        command = f"addpath('{Path(__file__).parent / 'matlab'}'); simulate_chunk('{work_dir / params_name}', [{' '.join(map(str, jobs))}], '{out_dir}')"
+        # `done` markers are named by each worker's first job.
+        job_list = " ".join(map(str, jobs))
+        script_dir = Path(__file__).parent / "matlab"
+        command = f"addpath('{script_dir}'); simulate_chunk('{work_dir / params_name}', [{job_list}], '{out_dir}')"
         log = open(work_dir / f"{out_name}_worker_{worker:02d}.log", "w")
-        low_priority = (
-            [nice, "-n", "10"] if (nice := shutil.which("nice")) else []
-        )  # Keep the machine usable meanwhile.
+        # Low priority keeps the machine usable meanwhile.
+        low_priority = [nice, "-n", "10"] if (nice := shutil.which("nice")) else []
         process = subprocess.Popen(
             [*low_priority, matlab, "-nodisplay", "-nosplash", "-singleCompThread", "-batch", command],
             stdout=log,
@@ -218,7 +238,9 @@ def _common_params(sequence):
         f0=probe.CENTER_HZ,
         fs=FIELD_II_RATE_HZ,
         pitch=probe.PITCH_M,
-        n_elements=float(probe.ELEMENTS),  # MATLAB would keep a Python int as int64 and round the products below.
+        n_elements=float(
+            probe.ELEMENTS
+        ),  # A Python int would reach MATLAB as int64, which rounds the products in simulate_chunk.m.
         element_width=ELEMENT_WIDTH_M,
         sub_length=SUB_ELEMENT_M,
         impulse_width=sequence.impulse_width,
@@ -229,27 +251,31 @@ def _common_params(sequence):
     )
 
 
-def simulate(ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None):
-    """Run every transmission of the moving ball with Field II in parallel MATLAB processes; finished jobs are skipped."""
+def _run(params, work_dir, prefix, workers, matlab):
+    """Save the MATLAB parameters of one simulation and run its jobs; ``prefix`` names its files."""
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
+    _check_parameters(params, work_dir, f"{prefix}tx")
+    savemat(work_dir / f"{prefix}params.mat", params)
+    return _launch(work_dir, f"{prefix}params.mat", len(params["config"]), f"{prefix}tx", workers, matlab)
+
+
+def simulate(ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None):
+    """Run every transmission of the moving ball with Field II in parallel MATLAB processes; finished jobs are skipped."""
     config, angle, _, times = sequence.jobs()
     points, amplitudes = ball.draw()
-    savemat(
-        work_dir / "params.mat",
-        dict(
-            _common_params(sequence),
-            config=config.astype(float),
-            angle_index=angle.astype(float),
-            times=times,
-            points=points,
-            amplitudes=amplitudes,
-            center=np.asarray(ball.center),
-            axis=np.asarray(ball.axis, float),
-            omega=ball.omega,
-        ),
+    params = dict(
+        _common_params(sequence),
+        config=config.astype(float),
+        angle_index=angle.astype(float),
+        times=times,
+        points=points,
+        amplitudes=amplitudes,
+        center=np.asarray(ball.center),
+        axis=np.asarray(ball.axis, float),
+        omega=ball.omega,
     )
-    return _launch(work_dir, "params.mat", len(times), "tx", workers, matlab)
+    return _run(params, work_dir, "", workers, matlab)
 
 
 def _tissue_jobs(tissue: Tissue, ball: Ball, sequence: Sequence):
@@ -281,27 +307,22 @@ def simulate_tissue(
     tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, *, workers=24, matlab=None, name="tissue"
 ):
     """Run the tissue with Field II in scatterer chunks, once per displacement state (one if it is static)."""
-    work_dir = Path(work_dir)
-    work_dir.mkdir(parents=True, exist_ok=True)
     jobs = _tissue_jobs(tissue, ball, sequence)
-    savemat(
-        work_dir / f"{name}_params.mat",
-        dict(
-            _common_params(sequence),
-            config=jobs["config"].astype(float),
-            angle_index=jobs["angle"].astype(float),
-            times=np.zeros(len(jobs["config"])),
-            first=jobs["first"],
-            last=jobs["last"],
-            shifts=jobs["shifts"],
-            points=jobs["points"],
-            amplitudes=jobs["amplitudes"],
-            center=np.asarray(ball.center),
-            axis=np.asarray(ball.axis, float),
-            omega=0.0,
-        ),
+    params = dict(
+        _common_params(sequence),
+        config=jobs["config"].astype(float),
+        angle_index=jobs["angle"].astype(float),
+        times=np.zeros(len(jobs["config"])),
+        first=jobs["first"],
+        last=jobs["last"],
+        shifts=jobs["shifts"],
+        points=jobs["points"],
+        amplitudes=jobs["amplitudes"],
+        center=np.asarray(ball.center),
+        axis=np.asarray(ball.axis, float),
+        omega=0.0,
     )
-    return _launch(work_dir, f"{name}_params.mat", len(jobs["config"]), f"{name}_tx", workers, matlab)
+    return _run(params, work_dir, f"{name}_", workers, matlab)
 
 
 def interpolation_weights(positions, value, order=4):
@@ -319,12 +340,12 @@ def interpolation_weights(positions, value, order=4):
     return indices, weights
 
 
-def _decimated(path, t_start, samples, offset_rate=FIELD_II_RATE_HZ):
+def _decimated(path, t_start, samples):
     """One Field II result placed on the common time axis and decimated to ``RF_RATE_HZ``: (samples, channels)."""
     data = loadmat(path)
     v, t1 = data["v"].astype(np.float64), float(data["t1"].squeeze())
-    ratio = round(offset_rate / RF_RATE_HZ)
-    offset = round((t1 - t_start) * offset_rate)
+    ratio = round(FIELD_II_RATE_HZ / RF_RATE_HZ)
+    offset = round((t1 - t_start) * FIELD_II_RATE_HZ)
     wide = np.zeros((samples * ratio, v.shape[1]))
     lo, hi = max(offset, 0), min(offset + len(v), len(wide))
     if hi > lo:
@@ -374,9 +395,7 @@ def assemble_tissue(tissue: Tissue, ball: Ball, sequence: Sequence, work_dir, sc
     for config in (1, 2):
         for angle in range(angles):
             for frame in range(sequence.frames):
-                indices, weights = interpolation_weights(
-                    shifts, tissue.displacement(sequence.time(frame, angle, config))
-                )
+                indices, weights = interpolation_weights(shifts, tissue.displacement(frame / sequence.prf_hz))
                 rf[config - 1][:, :, angle, frame] = (
                     np.tensordot(weights, states[config - 1][indices, :, :, angle], 1) * scale
                 )
@@ -409,13 +428,11 @@ def anti_alias(rf, taps=101):
 
 
 def iq_from_rf(rf, t_start, mode):
-    """IQ data a Verasonics sampling mode would deliver, from RF sampled at 4 x f0.
+    """IQ data and rate of a Verasonics sampling mode, from RF sampled at 4 x f0.
 
-    ``bs100bw`` is direct quadrature sampling: I and Q are two successive RF samples, so Q is taken a quarter
-    carrier period after I. The suffix ``-aa`` first bandpasses the RF to the sampled band, as the hardware filter does,
-    and ``-retimed`` moves Q onto the I instants with a fractional-delay filter (a quarter sample), which rcabeam does
-    not do. ``ideal-15`` and ``ideal-30`` demodulate by mixing and lowpass filtering, so
-    I and Q are simultaneous, at 15 and 30 MS/s.
+    ``bs100bw``: I and Q are two successive RF samples, so Q lags I by a quarter carrier period. Suffix ``-aa``
+    bandpasses the RF first, like the hardware filter; ``-retimed`` moves Q back onto I with a fractional delay.
+    ``ideal-15`` and ``ideal-30``: mixing and lowpass filtering, with simultaneous I and Q, at 15 and 30 MS/s.
     """
     f0 = probe.CENTER_HZ
     if mode.startswith("bs100bw"):
@@ -428,30 +445,12 @@ def iq_from_rf(rf, t_start, mode):
         blocks = rf[:usable].reshape(usable // 4, 4, *rf.shape[1:])
         q = retime(blocks[:, 1].astype(np.float64), 0.25) if "retimed" in flags else blocks[:, 1]
         return (blocks[:, 0] - 1j * q).astype(np.complex64), f0
-    if mode == "ideal-15-hilbert":
-        # The analytic signal of the bandpassed RF, mixed down and decimated without further filtering: the same band
-        # edges as the direct-sampling variants, so what separates them from it is the quadrature lag alone.
-        t = t_start + np.arange(rf.shape[0]) / RF_RATE_HZ
-        analytic = hilbert(anti_alias(rf), axis=0) * np.exp(-2j * np.pi * f0 * t).reshape(-1, *([1] * (rf.ndim - 1)))
-        return analytic[::4].astype(np.complex64), f0
-    decimation = {"ideal-15": 4, "ideal-30": 2}.get(mode.removesuffix("-aa"))
+    decimation = {"ideal-15": 4, "ideal-30": 2}.get(mode)
     if decimation is None:
         raise ValueError(f"Unknown acquisition mode {mode!r}")
-    if mode.endswith("-aa"):
-        rf = anti_alias(rf)  # The same bandpass as the direct-sampling variants, for a like-for-like reference.
     t = t_start + np.arange(rf.shape[0]) / RF_RATE_HZ
     mixed = 2 * rf * np.exp(-2j * np.pi * f0 * t).reshape(-1, *([1] * (rf.ndim - 1)))
     return resample_poly(mixed, 1, decimation, axis=0).astype(np.complex64), RF_RATE_HZ / decimation
-
-
-def kasai_axial_velocity(iq, prf_hz, f0=probe.CENTER_HZ, c=SOUND_SPEED):
-    """Axial velocity (m/s, positive away from the probe) from the lag-1 autocorrelation over the last axis.
-
-    The beamformed IQ carries the phase ``exp(-j 2 pi f0 tau)`` with ``tau = 2 z / c``, so a scatterer moving away
-    at ``v`` advances the phase by ``-4 pi f0 v / (c prf)`` per frame.
-    """
-    lag1 = np.sum(iq[..., 1:] * np.conj(iq[..., :-1]), axis=-1)
-    return -c * prf_hz * np.angle(lag1) / (4 * np.pi * f0)
 
 
 __all__ = [
@@ -462,7 +461,6 @@ __all__ = [
     "assemble_tissue",
     "field_ii_dir",
     "iq_from_rf",
-    "kasai_axial_velocity",
     "simulate",
     "simulate_tissue",
 ]

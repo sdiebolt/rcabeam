@@ -1,38 +1,29 @@
 """Backscatter tensor imaging (BTI) for row-column arrays: Cross-BTI and FMAS-BTI.
 
-BTI (Papadacci et al., IEEE TUFFC 2014) infers the local orientation of fibrous tissue from the
-spatial coherence of its echoes, which decays more slowly along the fibers than across them. A
-row-column array has no 2-D receive aperture, so both estimators here correlate its two orthogonal
-1-D apertures: every RC column (receiving at ``x_el[n]``) with every CR row (receiving at
-``y_el[n']``). At a voxel on the element grid, ``(x_el[n_v], y_el[n'_v])``, the column acts as a
-virtual element at ``(x_el[n], y_el[n'_v])`` and the row as one at ``(x_el[n_v], y_el[n'])``, so the
-pair samples the 2-D coherence at the lag ``(dx, dy) = (n - n_v, n'_v - n')``, in element pitches.
+BTI (Papadacci et al., IEEE TUFFC 2014) finds the orientation of fibrous tissue
+from the spatial coherence of its echoes, which decays more slowly along the
+fibers than across them. A row-column array has no 2-D receive aperture, so both
+estimators correlate every RC column with every CR row: at a voxel above element
+``(n_v, n'_v)``, the pair ``(n, n')`` samples the 2-D coherence at the lag
+``(n - n_v, n'_v - n')`` in element pitches.
 
-- **Cross-BTI** compounds each delayed channel coherently over angles, as XDoppler does.
-- **FMAS-BTI** compounds the signed square root of each angle's delayed channel, as RC-FMAS does;
-  its coherence equals the sum over RC x CR angle pairs of ``sgnsqrt(x_RC * conj(x_CR))``.
+- **Cross-BTI** sums each delayed channel over angles, as XDoppler does.
+- **FMAS-BTI** sums the signed square root of each angle's delayed channel, as
+  RC-FMAS does.
 
-Both need **sub-apertures**: summing ``subaperture`` adjacent channels partially focuses each
-aperture in receive, which removes most of the unlocalized energy from the normalization, at the
-price of a coherence map smoothed over ``subaperture`` lags. In the fiber-phantom benchmark of
-rca-ultrafast (128 + 128 elements at 0.2 mm, 6 MHz, 41 + 41 plane waves), element-level Cross-BTI had
-mean orientation errors of 17-51 degrees, against 3-11 degrees with tuned sub-apertures. The best
-size depends on depth and probe (25 elements at 6-9 mm, 61-97 at 30 mm there), so choose it for your
-configuration; ``validation/bti.py`` shows how.
+Summing ``subaperture`` adjacent channels before correlating removes most
+unfocused energy, at the cost of a smoother coherence map. Element-level
+correlation gives much larger orientation errors in simulation. The best size
+depends on depth and probe; ``validation/bti_compare.py`` shows how to choose it.
 
-``tensor_orientation`` turns a coherence map into a fiber direction and a 2-D fractional anisotropy.
+Other RCA-BTI methods: Pham et al. (Ultrasound Med. Biol. 2026) rotate the probe
+with a motor; Chen & Li (IEEE IUS 2026) build a virtual 2-D array from groups of
+plane waves. ``validation/bti_compare.py`` compares them with these estimators.
 
-Other RCA-BTI methods: Pham et al. (Ultrasound Med. Biol. 2026) rotate the probe with a motor and
-fit an ellipse to the coherence measured in each direction; Chen & Li (IEEE IUS 2026, simulation
-only) compound groups of plane waves into a virtual 2-D array per acquisition and merge one component
-of each acquisition's coherence ellipse. ``validation/bti_compare.py`` runs both, and a rotated linear
-probe, against these estimators.
-
-Conventions follow ``rcabeam.sim``: RC transmits plane waves steered in y and receives on columns
-at ``x = x_el``; CR the reverse. Directions are in degrees from the x axis in the (x, y) plane,
-modulo 180. The estimators need the whole receive aperture: build ``geom`` with ``fnumber=None``,
-as the benchmark did, otherwise channels outside the dynamic aperture count as zero coherence.
-Validated on simulated fiber phantoms only.
+Conventions follow ``rcabeam.sim``. Directions are in degrees from the x axis,
+modulo 180. Build ``geom`` with ``fnumber=None``: channels outside the dynamic
+aperture would otherwise count as zero coherence. Validated on simulated
+phantoms only.
 """
 
 from __future__ import annotations
@@ -323,12 +314,14 @@ def tensor_orientation(
 ) -> tuple[float, float]:
     """Fiber direction and 2-D fractional anisotropy from the second moments of a coherence map.
 
-    The coherence tensor is ``T = sum w(l) l l^T / sum w(l)`` over lags with
-    ``r_min <= |l| <= r_max``, weighted by ``w = max(Re R, 0)``. Its principal eigenvector is the
-    fiber direction and ``FA = (l1 - l2) / (l1 + l2)``. A sub-aperture box sum adds an isotropic
-    covariance to the map, which does not rotate the eigenvectors, so this estimator is unbiased
-    by the sub-aperture smoothing. NaN lags get zero weight. The rca-ultrafast benchmark used
-    ``r_max = min(20, N // 2 - (subaperture - 1) // 2 - 1)`` for ``N`` elements per aperture.
+    The tensor is ``T = sum w(l) l l^T / sum w(l)`` over lags ``l`` with
+    ``r_min <= |l| <= r_max``, weighted by ``w = max(Re R, 0)``; NaN lags get zero
+    weight. Its principal eigenvector is the fiber direction and
+    ``FA = (l1 - l2) / (l1 + l2)``. Sub-aperture smoothing adds an isotropic term to
+    ``T``, which lowers FA but does not rotate the direction; clipping and the
+    annulus make this only approximate. Simulated benchmarks used
+    ``r_max = min(20, N // 2 - (subaperture - 1) // 2 - 1)`` for ``N`` elements per
+    aperture.
 
     Parameters
     ----------

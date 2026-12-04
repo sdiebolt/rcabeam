@@ -1,4 +1,4 @@
-"""Resident CuPy global temporal filtering (requires the optional gpu extra)."""
+"""Temporal SVD clutter filtering of CuPy arrays on the GPU (requires the `gpu` extra)."""
 
 from time import perf_counter
 from typing import Literal
@@ -8,7 +8,7 @@ import numpy as np
 from cupy_backends.cuda.libs import cusolver
 from cupyx import errstate
 
-from rcabeam.clutter import Solver, _rank_interval
+from rcabeam.clutter import _ROW_CHUNK, Solver, _rank_interval
 
 IQ = cp.ndarray | tuple[cp.ndarray, ...]
 _mean_power = cp.ReductionKernel(
@@ -117,17 +117,13 @@ def temporal_basis(
     timings: dict[str, float] | None = None,
     diagnostics: dict | None = None,
 ) -> tuple[cp.ndarray, cp.ndarray]:
-    """Return descending singular values and full column-oriented temporal V.
+    """Return the singular values and temporal singular vectors of GPU IQ.
 
-    A tuple estimates one shared basis from all arrays stacked conceptually along
-    their flattened row axes (e.g. raw RC/CR). The Gram path sums products without
-    concatenating inputs. Both solvers accept explicit precision; complex128 SVD
-    is the reference. Gram eigenvalue diagnostics expose roundoff clipping; scaling
-    prevents amplitude overflow, not loss of weak eigenmodes. Direct SVD's workspace can still
-    be large. No sampled basis, centering, cutoff selection or precision downgrade.
-    Arrays must be finite and on the current device; results stay on that device.
-    Optional timings record synchronized matrix construction and decomposition
-    wall seconds; basis validation/call overhead is not included in those fields.
+    A tuple of arrays (e.g. RC and CR) gives one basis shared by all of them, as if
+    their rows were stacked. Nothing is centered or windowed. ``gram`` diagonalizes
+    the frames-by-frames matrix ``X^H X``: fast, but it squares the condition
+    number, so very weak modes lose accuracy. ``svd`` is exact but needs a large
+    workspace. Inputs must be finite and on the current device; results stay there.
 
     Parameters
     ----------
@@ -138,9 +134,11 @@ def temporal_basis(
     precision
         Working precision of the decomposition.
     timings
-        If given, receives the synchronized wall seconds of matrix construction and decomposition.
+        If given, receives the wall seconds of building the matrix
+        (``matrix_seconds``) and of the decomposition (``decomposition_seconds``).
     diagnostics
-        If given, receives the Gram eigenvalue diagnostics.
+        If given, receives the ``gram`` eigenvalue diagnostics: input scale, row
+        count, minimum eigenvalue and how many negative eigenvalues were clipped.
 
     Returns
     -------
@@ -149,7 +147,17 @@ def temporal_basis(
     basis
         Temporal singular vectors as columns.
     """
-    arrays = _inputs(iq)
+    return _temporal_basis(_inputs(iq), method, precision, timings, diagnostics)
+
+
+def _temporal_basis(
+    arrays: tuple[cp.ndarray, ...],
+    method: Solver,
+    precision: Literal["complex64", "complex128"],
+    timings: dict[str, float] | None = None,
+    diagnostics: dict | None = None,
+) -> tuple[cp.ndarray, cp.ndarray]:
+    """Compute `temporal_basis` of already validated arrays."""
     frames = arrays[0].shape[-1]
     if precision not in ("complex64", "complex128"):
         raise ValueError("Precision must be complex64 or complex128")
@@ -163,8 +171,8 @@ def temporal_basis(
         gram = cp.zeros((frames, frames), dtype)
         for array in arrays:
             matrix = array.reshape(-1, frames)
-            for start in range(0, len(matrix), 16384):
-                source = matrix[start : start + 16384]
+            for start in range(0, len(matrix), _ROW_CHUNK):
+                source = matrix[start : start + _ROW_CHUNK]
                 block = cp.empty(source.shape, dtype)
                 # Componentwise division avoids complex-division overflow; promote
                 # before normalization so complex128 never scales in float32.
@@ -237,11 +245,11 @@ def _filtered_block(block: cp.ndarray, vectors: cp.ndarray, adjoint: cp.ndarray,
 
 
 def apply_temporal_filter(iq: IQ, basis: cp.ndarray, *, rank_start: int, rank_stop: int | None = None) -> IQ:
-    """Apply the smaller retained/discarded projector in the basis dtype.
+    """Keep the temporal components ``rank_start`` to ``rank_stop`` of IQ in a given basis.
 
-    Discarding two modes uses X - (X V_c) V_c^H, not reconstruction from 198
-    retained modes. Inputs remain unchanged; output shapes/dtypes are preserved.
-    Roundoff/cancellation in complex64 must be checked against the SVD reference.
+    Computes ``X V V^H`` over the kept vectors ``V``, or ``X - X W W^H`` over the
+    removed ones ``W`` when fewer are removed, in the basis dtype. Inputs are not
+    modified.
 
     Parameters
     ----------
@@ -260,31 +268,36 @@ def apply_temporal_filter(iq: IQ, basis: cp.ndarray, *, rank_start: int, rank_st
         Filtered IQ in the shape and dtype of the input.
     """
     arrays = _inputs(iq)
+    start, stop = _rank_interval(arrays[0].shape[-1], rank_start, rank_stop)
+    result = _apply_temporal_filter(arrays, basis, start, stop)
+    return result if isinstance(iq, tuple) else result[0]
+
+
+def _apply_temporal_filter(
+    arrays: tuple[cp.ndarray, ...], basis: cp.ndarray, start: int, stop: int
+) -> tuple[cp.ndarray, ...]:
+    """Apply `apply_temporal_filter` to already validated arrays and ranks."""
     frames = arrays[0].shape[-1]
-    start, stop = _rank_interval(frames, rank_start, rank_stop)
     vectors, subtract = _filter_vectors(basis, frames, start, stop)
     adjoint = vectors.conj().T
     result = []
     for array in arrays:
         matrix = array.reshape(-1, frames)
         filtered = cp.empty(matrix.shape, array.dtype)
-        for first in range(0, len(matrix), 16384):
-            block = matrix[first : first + 16384].astype(basis.dtype, copy=False)
+        for first in range(0, len(matrix), _ROW_CHUNK):
+            block = matrix[first : first + _ROW_CHUNK].astype(basis.dtype, copy=False)
             filtered[first : first + len(block)] = _filtered_block(block, vectors, adjoint, subtract)
         if not bool(cp.isfinite(filtered).all()):
             raise np.linalg.LinAlgError("Nonfinite filtered IQ; rescale the input")
         result.append(filtered.reshape(array.shape))
-    return tuple(result) if isinstance(iq, tuple) else result[0]
+    return tuple(result)
 
 
 def filtered_power(iq: cp.ndarray, basis: cp.ndarray, *, rank_start: int, rank_stop: int | None = None) -> cp.ndarray:
-    """Image-domain filtered PD without allocating a full filtered IQ ensemble.
+    """Power Doppler of filtered beamformed IQ, without storing the filtered IQ.
 
-    Retained-coordinate norms give power directly for narrow bands. For wide
-    bands, chunked residuals avoid subtracting nearly equal total/projected energies.
-    Real/imaginary squares and accumulation use float64 to avoid power overflow
-    or cancellation in float32; projection arithmetic follows the basis dtype.
-    Original T is the denominator. This is not reduced-component beamforming.
+    Equals ``power_doppler(apply_temporal_filter(iq, basis, ...))``: the mean is
+    over all frames, not only the kept components. Powers accumulate in float64.
 
     Parameters
     ----------
@@ -313,8 +326,8 @@ def filtered_power(iq: cp.ndarray, basis: cp.ndarray, *, rank_start: int, rank_s
     matrix = iq.reshape(-1, frames)
     adjoint = vectors.conj().T if subtract else None
     power = cp.empty(len(matrix), cp.float64)
-    for first in range(0, len(matrix), 16384):
-        block = matrix[first : first + 16384].astype(basis.dtype, copy=False)
+    for first in range(0, len(matrix), _ROW_CHUNK):
+        block = matrix[first : first + _ROW_CHUNK].astype(basis.dtype, copy=False)
         if subtract:
             values = _filtered_block(block, vectors, adjoint, True)
         else:
@@ -333,13 +346,9 @@ def svd_reference(
     timings: dict[str, float] | None = None,
     precision: Literal["complex64", "complex128"] = "complex128",
 ) -> tuple[IQ, cp.ndarray, cp.ndarray]:
-    """Full direct SVD, zero discarded singular values, reconstruct U Sigma V^H.
+    """Filter IQ with a full SVD, ``U S V^H`` with the removed singular values zeroed.
 
-    Complex128 is the default reference; complex64 is an explicit comparison.
-
-    Returns filtered IQ, singular values and V for benchmark diagnostics. For tall
-    matrices, U overwrites the solver's input copy without a second allocation.
-    Neither precision uses the complementary-projector shortcut.
+    The exact reference for `svd_clutter_filter`, also returning the decomposition.
 
     Parameters
     ----------
@@ -350,7 +359,8 @@ def svd_reference(
     rank_stop
         End of the retained interval, exclusive. ``None`` retains through the last.
     timings
-        If given, receives the synchronized wall seconds of the decomposition.
+        If given, receives the wall seconds of building the matrix, of the
+        decomposition and of the reconstruction (``application_seconds``).
     precision
         Working precision.
 
@@ -380,8 +390,8 @@ def svd_reference(
     for array in arrays:
         rows = array.size // frames
         filtered = cp.empty((rows, frames), array.dtype)
-        for first in range(0, rows, 16384):
-            block = u[offset + first : offset + min(first + 16384, rows)]
+        for first in range(0, rows, _ROW_CHUNK):
+            block = u[offset + first : offset + min(first + _ROW_CHUNK, rows)]
             filtered[first : first + len(block)] = (block * kept_values) @ vh
         if not bool(cp.isfinite(filtered).all()):
             raise np.linalg.LinAlgError("Nonfinite SVD reconstruction")
@@ -401,7 +411,11 @@ def svd_clutter_filter(
     method: Solver = "gram",
     precision: Literal["complex64", "complex128"] = "complex128",
 ) -> IQ:
-    """Direct SVD reference or optimized Gram filter; no silent precision fallback.
+    """Keep the temporal singular components ``rank_start`` to ``rank_stop`` of GPU IQ.
+
+    ``gram`` estimates the basis with `temporal_basis` and applies it with
+    `apply_temporal_filter`; ``svd`` uses `svd_reference`. The computation runs in
+    ``precision``.
 
     Parameters
     ----------
@@ -424,6 +438,7 @@ def svd_clutter_filter(
     if method == "svd":
         return svd_reference(iq, rank_start=rank_start, rank_stop=rank_stop, precision=precision)[0]
     arrays = _inputs(iq)
-    _rank_interval(arrays[0].shape[-1], rank_start, rank_stop)
-    _, basis = temporal_basis(iq, method=method, precision=precision)
-    return apply_temporal_filter(iq, basis, rank_start=rank_start, rank_stop=rank_stop)
+    start, stop = _rank_interval(arrays[0].shape[-1], rank_start, rank_stop)
+    _, basis = _temporal_basis(arrays, method, precision)
+    result = _apply_temporal_filter(arrays, basis, start, stop)
+    return result if isinstance(iq, tuple) else result[0]

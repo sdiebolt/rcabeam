@@ -14,40 +14,19 @@ pytestmark = pytest.mark.cuda_extension
 
 
 def _reject_device_allocation(size: int) -> NoReturn:
-    """Reject device allocations during warmed reconstruction.
-
-    Parameters
-    ----------
-    size
-        Requested bytes.
-
-    Raises
-    ------
-    AssertionError
-        An allocation was attempted.
-    """
+    """Reject device allocations during warmed reconstruction."""
     raise AssertionError(f"Unexpected device allocation: {size} bytes")
 
 
 @pytest.mark.parametrize("storage", ["float32", "float16"])
 @pytest.mark.parametrize("spatial", [False, True])
 @pytest.mark.parametrize("frames", [3, 8, 66])
-def test_workspace_reuses_buffers(storage: str, spatial: bool, frames: int) -> None:
-    """Packing and repeat reconstruction preserve canonical IQ and buffer identity.
-
-    Parameters
-    ----------
-    storage, spatial, frames
-        Precision, traversal, and scalar/cooperative/partial-frame coverage.
-    """
+def test_workspace_reuses_buffers(storage: str, spatial: bool, frames: int, random_iq, opw_scene) -> None:
+    """Packing and repeat reconstruction preserve canonical IQ and buffer identity."""
+    angles, grid, geom = opw_scene
     rng = np.random.default_rng(222)
     shape = (48, 3, 4, frames)
-    rc = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
-    cr = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
-    elements = np.linspace(-0.001, 0.001, 3)
-    geom = RCAGeometry(elements, elements, fs=2e6, f_demod=1e6)
-    angles = np.linspace(-0.1, 0.1, 4)
-    grid = (np.linspace(-0.001, 0.001, 3), np.array([0.005, 0.007]), np.linspace(-0.001, 0.003, 5))
+    rc, cr = random_iq(rng, shape), random_iq(rng, shape)
     expected = beamform_ensemble(rc, cr, angles, 1e-6, grid, geom, iq_storage=storage)  # ty: ignore[invalid-argument-type]
     workspace = OpwWorkspace(shape, angles, 1e-6, grid, geom, iq_storage=storage, spatial_order=spatial)  # ty: ignore[invalid-argument-type]
     with pytest.raises(RuntimeError, match="Pack"):
@@ -91,11 +70,10 @@ def test_workspace_rejects_stale_packs_and_streams() -> None:
         OpwWorkspace(shape, axis, 0.0, grid, geom, iq_storage="invalid")  # ty: ignore[invalid-argument-type]
 
 
-def test_workspace_spatial_tile_boundary() -> None:
+def test_workspace_spatial_tile_boundary(random_iq) -> None:
     """A partial geometry tile and odd lateral tails scatter into canonical output."""
     shape = (32, 2, 2, 8)
-    rng = np.random.default_rng(22)
-    rc = (rng.normal(size=shape) + 1j * rng.normal(size=shape)).astype(np.complex64)
+    rc = random_iq(np.random.default_rng(22), shape)
     el = np.array([-0.001, 0.001])
     angles = np.array([-0.1, 0.1])
     grid = (np.linspace(-0.001, 0.001, 65), np.array([0.005]), np.linspace(-0.001, 0.001, 253))

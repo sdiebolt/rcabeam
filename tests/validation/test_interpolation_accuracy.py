@@ -1,20 +1,13 @@
 """The interpolation accuracy experiment separates signal the rate cannot capture from interpolation error."""
 
-import importlib
-
 import numpy as np
 import pytest
 
-pytestmark = pytest.mark.cuda_extension
-
-
-@pytest.fixture
-def experiment(monkeypatch):
-    return importlib.import_module("validation.interpolation")
+from validation import interpolation as experiment
 
 
 @pytest.mark.parametrize("samples", [16, 17])
-def test_fft_upsampling_is_exact_for_bandlimited_signals(experiment, samples):
+def test_fft_upsampling_is_exact_for_bandlimited_signals(samples):
     n, factor = samples, 4
     bins = np.array([0, 1, 2, 3, -1, -3]) if n == 16 else np.array([0, 1, 4, -2, -8])  # Below Nyquist.
     amplitudes = np.arange(1, len(bins) + 1) * (1 + 0.5j)
@@ -25,7 +18,8 @@ def test_fft_upsampling_is_exact_for_bandlimited_signals(experiment, samples):
     np.testing.assert_allclose(experiment.fft_upsample(signal, factor), expected, atol=1e-10)
 
 
-def test_rate_limits_what_is_captured_and_upsampling_removes_interpolation_error(experiment):
+@pytest.mark.cuda_extension
+def test_rate_limits_what_is_captured_and_upsampling_removes_interpolation_error():
     report = experiment.run(grid=6, elements=8, angles=3, rates_hz=(15e6, 30e6), upsample=4)
     rows = {(r["iq_rate_hz"], r["interpolation"]): r for r in report["rows"]}
     assert set(rows) == {(rate, m) for rate in (15e6, 30e6) for m in (*experiment.MODES, experiment.UPSAMPLED)}
@@ -35,7 +29,7 @@ def test_rate_limits_what_is_captured_and_upsampling_removes_interpolation_error
     assert all(rows[30e6, m]["iq_error"] < rows[15e6, m]["iq_error"] for m in experiment.MODES)
 
 
-def test_rejects_invalid_arguments(experiment):
+def test_rejects_invalid_arguments():
     with pytest.raises(SystemExit, match="2"):
         experiment.main(["--grid", "0"])
     with pytest.raises(SystemExit, match="2"):

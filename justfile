@@ -5,12 +5,8 @@ default: test
 test:
     uv run --no-sync pytest -q
 
-lint:
-    uvx ruff check src tests benchmarks validation examples tools support
-    uvx ruff format --check src tests benchmarks validation examples tools support
-
 fmt:
-    uvx ruff format src tests benchmarks validation examples tools support
+    uvx ruff format .
 
 # Examples.
 quickstart:
@@ -26,15 +22,15 @@ bench *args:
 bench-clutter *args:
     uv run --no-sync python -m benchmarks.clutter {{args}}
 
+storage *args:
+    uv run --no-sync python -m benchmarks.storage_estimate {{args}}
+
 # Validation: how accurate, against ground truth.
 validate-interpolation *args:
     uv run --no-sync python -m validation.interpolation {{args}}
 
 validate-ball *args:
     uv run --no-sync python -m validation.spinning_ball {{args}}
-
-validate-bti *args:
-    uv run --no-sync python -m validation.bti {{args}}
 
 compare-bti *args:
     uv run --no-sync python -m validation.bti_compare {{args}}

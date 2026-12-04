@@ -1,25 +1,11 @@
-"""Published alternatives to Cross-BTI and FMAS-BTI, for ``validation.bti_compare``.
+"""Published RCA-BTI methods, reimplemented for ``validation.bti_compare``.
 
-- **Chen & Li, IEEE IUS 2026** ("Ultrasound backscatter tensor imaging using row-column addressed
-  arrays", doi:10.1109/IUS62466.2026.11774435): no probe motion. Each acquisition (RC, CR) is turned
-  into "virtual delayed channel data" by sub-plane-wave compounding (consecutive steering angles are
-  summed in groups, so each group acts as a virtual transmit element along the steering axis), the
-  coherence of that 2-D virtual array (their Eq. 1) gets an ellipse fit, and the two major axes are
-  merged by keeping one component of each: "the y component of the RC vector and the x component of
-  the CR vector are retained and combined through vector summation". The proceedings are three
-  pages, simulation only, and leave details open, so this is our reconstruction, with the choices
-  marked below. In particular the figure's axis labels do not settle which component of which map
-  is kept, so ``components`` implements both readings.
-- **Pham et al., Ultrasound Med. Biol. 2026** (doi:10.1016/j.ultrasmedbio.2026.10.002): the RCA is
-  rotated by a motor and each position is acquired in RR and CC (rows transmit and receive, columns
-  transmit and receive), each a linear aperture. The local coherence is the area under the spatial
-  coherence function R(m) (their Eq. 1), one value per probe direction, and an ellipse fitted to the
-  polar diagram gives the orientation (long axis) and the anisotropy (short over long axis).
-- **Guillaumin et al. 2022**: a rotated linear probe, the Mallart-Fink coherence factor per
-  direction and the same polar ellipse.
-
-The two rotated references are ported from rca-ultrafast's benchmark. None of this belongs in
-``rcabeam``: these estimators are here to be compared against.
+- Chen & Li, IEEE IUS 2026 (doi:10.1109/IUS62466.2026.11774435): groups of plane waves act as virtual
+  transmit elements; an ellipse is fitted to each acquisition's coherence and one component of each
+  major axis is kept. The three-page paper leaves details open; our choices are marked below.
+- Pham et al., Ultrasound Med. Biol. 2026 (doi:10.1016/j.ultrasmedbio.2026.10.002): a motor-rotated
+  RCA acquired in RR and CC; the area under the spatial coherence at each rotation, then a polar ellipse.
+- Guillaumin et al. 2022: a rotated linear probe, the coherence factor per rotation, the same ellipse.
 
 Coordinates are ``(x, z, y)`` in meters; directions are degrees from the x axis, modulo 180.
 """
@@ -171,14 +157,9 @@ def ellipse_axis(
 def vector_sum(phi_rc: float, phi_cr: float, components: Components = "transmit") -> float:
     """Merge the RC and CR major axes as Chen & Li do: one component from each, summed.
 
-    Each axis is the unit vector at its angle in ``[0, 180)``. ``"transmit"`` keeps the component of
-    each map along its own steering axis (y for RC, x for CR): with rcabeam's conventions, RC rows
-    transmit plane waves steered in y, which reads their "y component of the RC vector" literally.
-    ``"receive"`` keeps the components along the receive axes instead. With their Fig. 2 values,
-    RC at 86.92 deg and CR at 65.50 deg, ``"transmit"`` gives their 67.45 deg vector. In our
-    simulations each map's major axis stays within a few degrees of its receive axis, so the
-    orientation comes from the small tilts of the two maps; ``"receive"`` then returns about 45 or
-    135 degrees whatever the fibers, and ``"transmit"`` reproduces their sparse-phantom result.
+    ``"transmit"`` keeps each axis's component along its steering axis (y for RC, x for CR), which
+    reproduces the 67.45 deg of their Fig. 2 from RC 86.92 deg and CR 65.50 deg. ``"receive"`` keeps
+    the receive-axis components instead, and returns about 45 or 135 degrees in our simulations.
     """
     a, b = np.deg2rad(phi_rc % 180), np.deg2rad(phi_cr % 180)
     x, y = (np.cos(b), np.sin(a)) if components == "transmit" else (np.cos(a), np.sin(b))

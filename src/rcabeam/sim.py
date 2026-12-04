@@ -1,4 +1,4 @@
-"""Tiny RCA synthetic data generator and reference delay code."""
+"""RCA geometry, point-target simulation and per-frame delay-and-sum."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 Interpolation = Literal["nearest", "linear", "cubic"]
 INTERPOLATION_MODES: dict[str, int] = {"nearest": 0, "linear": 1, "cubic": 2}
@@ -184,8 +184,8 @@ def simulate_point(
     sigma_t
         Gaussian pulse width in seconds when `bandwidth_hz` is omitted.
     bandwidth_hz
-        Full -6 dB bandwidth in Hz. When provided, use a bandlimited pulse with
-        anti-alias roll-off rather than the legacy Gaussian envelope.
+        Full -6 dB bandwidth in Hz. If given, use `sample_bandlimited_pulse`
+        instead of the Gaussian envelope of width `sigma_t`.
 
     Returns
     -------
@@ -215,6 +215,35 @@ def simulate_point(
     return out
 
 
+def _f32(values: ArrayLike) -> NDArray[np.float32]:
+    """Return values as a contiguous float32 array, as the CUDA bindings take them."""
+    return np.ascontiguousarray(values, dtype=np.float32)
+
+
+def _starts(t_start: float | ArrayLike, n_angles: int) -> NDArray[np.float32]:
+    """Return one float32 first sample time per angle."""
+    return _f32(np.broadcast_to(np.asarray(t_start, dtype=np.float32), (n_angles,)))
+
+
+def _fnumber_arg(geom: RCAGeometry) -> float:
+    """Return the F-number as the CUDA kernels take it, -1 for the full aperture."""
+    return -1.0 if geom.fnumber is None else float(geom.fnumber)
+
+
+def _elements(geom: RCAGeometry, config: Literal["RC", "CR"]) -> NDArray[np.float32]:
+    """Return the receive element positions of an aperture: columns for RC, rows for CR."""
+    return _f32(geom.x_el if config == "RC" else geom.y_el)
+
+
+def _cuda_function(name: str):
+    """Return a function of the CUDA extension, or None when the extension is not built."""
+    try:
+        from rcabeam import _cuda_impl
+    except ImportError:
+        return None
+    return getattr(_cuda_impl, name, None)
+
+
 def _scan_coords(grid: tuple[np.ndarray, np.ndarray, np.ndarray]) -> np.ndarray:
     """Return flattened `(x, z, y)` scan coordinates."""
     x, z, y = grid
@@ -236,7 +265,7 @@ def delay_rca_channels(
     use_cuda: bool = True,
     interpolation: Interpolation = "linear",
 ) -> np.ndarray:
-    """Reference NumPy RCA delay-and-sum into per-angle volumes.
+    """Delay-and-sum one RCA frame into one volume per angle, on the GPU when possible.
 
     Parameters
     ----------
@@ -253,7 +282,7 @@ def delay_rca_channels(
     config
         `RC` or `CR` acquisition.
     use_cuda
-        Use CUDA when available.
+        Use the CUDA extension when it is built. NumPy is used otherwise.
     interpolation
         Fast-time interpolation. CUDA is only used for `linear`.
 
@@ -265,31 +294,24 @@ def delay_rca_channels(
     x, z, y = grid
     check_interpolation(interpolation)
     # The per-frame CUDA delay kernels only implement linear interpolation.
-    if use_cuda and interpolation == "linear":
-        try:
-            from rcabeam._cuda_impl import delay_rca_channels as cuda_delay_rca_channels
-        except ImportError:
-            pass
-        else:
-            arr = np.ascontiguousarray(iq_ch, dtype=np.complex64)
-            starts = np.ascontiguousarray(np.broadcast_to(np.asarray(t_start, dtype=np.float32), (len(angles),)))
-            elements = geom.x_el if config == "RC" else geom.y_el
-            scan = _scan_coords(grid)
-            out = np.empty((len(scan), len(angles)), dtype=np.complex64)
-            cuda_delay_rca_channels(
-                arr,
-                scan,
-                np.ascontiguousarray(elements, dtype=np.float32),
-                np.ascontiguousarray(angles, dtype=np.float32),
-                starts,
-                out,
-                0 if config == "RC" else 1,
-                float(geom.c),
-                float(geom.fs),
-                float(geom.f_demod),
-                -1.0 if geom.fnumber is None else float(geom.fnumber),
-            )
-            return out.reshape((len(x), len(z), len(y), len(angles)))
+    kernel = _cuda_function("delay_rca_channels") if use_cuda and interpolation == "linear" else None
+    if kernel is not None:
+        scan = _scan_coords(grid)
+        out = np.empty((len(scan), len(angles)), dtype=np.complex64)
+        kernel(
+            np.ascontiguousarray(iq_ch, dtype=np.complex64),
+            scan,
+            _elements(geom, config),
+            _f32(angles),
+            _starts(t_start, len(angles)),
+            out,
+            0 if config == "RC" else 1,
+            float(geom.c),
+            float(geom.fs),
+            float(geom.f_demod),
+            _fnumber_arg(geom),
+        )
+        return out.reshape((len(x), len(z), len(y), len(angles)))
 
     _, angles_out, _ = _delay_numpy(
         iq_ch, angles, t_start, grid, geom, config, channels_out=False, interpolation=interpolation
@@ -308,7 +330,9 @@ def delay_rca_channel_data(
     use_cuda: bool = True,
     interpolation: Interpolation = "linear",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Reference NumPy RCA delay into channel sums and per-angle volumes.
+    """Delay one RCA frame into angle-summed channels and per-angle volumes.
+
+    Runs on the GPU when possible, otherwise in NumPy.
 
     Parameters
     ----------
@@ -325,7 +349,7 @@ def delay_rca_channel_data(
     config
         `RC` or `CR` acquisition.
     use_cuda
-        Use CUDA when available.
+        Use the CUDA extension when it is built. NumPy is used otherwise.
     interpolation
         Fast-time interpolation. CUDA is only used for `linear`.
 
@@ -341,37 +365,31 @@ def delay_rca_channel_data(
     x, z, y = grid
     check_interpolation(interpolation)
     # The per-frame CUDA delay kernels only implement linear interpolation.
-    if use_cuda and interpolation == "linear":
-        try:
-            from rcabeam._cuda_impl import delay_rca_channel_data as cuda_delay_rca_channel_data
-        except ImportError:
-            pass
-        else:
-            arr = np.ascontiguousarray(iq_ch, dtype=np.complex64)
-            starts = np.ascontiguousarray(np.broadcast_to(np.asarray(t_start, dtype=np.float32), (len(angles),)))
-            elements = geom.x_el if config == "RC" else geom.y_el
-            scan = _scan_coords(grid)
-            _, nch, n_angles = arr.shape
-            channel_sum = np.empty((scan.shape[0], nch), dtype=np.complex64)
-            angle_sum = np.empty((scan.shape[0], n_angles), dtype=np.complex64)
-            n_active = np.empty(scan.shape[0], dtype=np.float32)
-            cuda_delay_rca_channel_data(
-                arr,
-                scan,
-                np.ascontiguousarray(elements, dtype=np.float32),
-                np.ascontiguousarray(angles, dtype=np.float32),
-                starts,
-                channel_sum,
-                angle_sum,
-                n_active,
-                0 if config == "RC" else 1,
-                float(geom.c),
-                float(geom.fs),
-                float(geom.f_demod),
-                -1.0 if geom.fnumber is None else float(geom.fnumber),
-            )
-            shape = (len(x), len(z), len(y))
-            return channel_sum.reshape((*shape, nch)), angle_sum.reshape((*shape, n_angles)), n_active.reshape(shape)
+    kernel = _cuda_function("delay_rca_channel_data") if use_cuda and interpolation == "linear" else None
+    if kernel is not None:
+        arr = np.ascontiguousarray(iq_ch, dtype=np.complex64)
+        scan = _scan_coords(grid)
+        _, nch, n_angles = arr.shape
+        channel_sum = np.empty((len(scan), nch), dtype=np.complex64)
+        angle_sum = np.empty((len(scan), n_angles), dtype=np.complex64)
+        n_active = np.empty(len(scan), dtype=np.float32)
+        kernel(
+            arr,
+            scan,
+            _elements(geom, config),
+            _f32(angles),
+            _starts(t_start, len(angles)),
+            channel_sum,
+            angle_sum,
+            n_active,
+            0 if config == "RC" else 1,
+            float(geom.c),
+            float(geom.fs),
+            float(geom.f_demod),
+            _fnumber_arg(geom),
+        )
+        shape = (len(x), len(z), len(y))
+        return channel_sum.reshape((*shape, nch)), angle_sum.reshape((*shape, n_angles)), n_active.reshape(shape)
 
     return _delay_numpy(iq_ch, angles, t_start, grid, geom, config, channels_out=True, interpolation=interpolation)
 

@@ -135,22 +135,34 @@ def render(console, report):
         "[dim]Same five point targets as the timing benchmark, on a reduced grid; relative L2 difference over the volume. "
         "IQ/Power error: against the 500 MS/s reference, so it includes signal the sampling rate cannot capture. "
         "Interp.: against the ideal (8x FFT-upsampled, cubic) reconstruction of the same samples, which "
-        "isolates the interpolation. Samples cover the same 18.4 us window.[/dim]"
+        f"isolates the interpolation. Samples cover the same {WINDOW_S * 1e6:.1f} us window.[/dim]"
     )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--grid", type=int, default=24)
-    parser.add_argument("--elements", type=int, default=24)
-    parser.add_argument("--angles", type=int, default=8)
+    parser.add_argument("--grid", type=int, default=24, help="Voxels along each axis (default: %(default)s)")
+    parser.add_argument("--elements", type=int, default=24, help="Elements per aperture (default: %(default)s)")
+    parser.add_argument("--angles", type=int, default=8, help="Plane-wave angles (default: %(default)s)")
     parser.add_argument(
-        "--bandwidth-mhz", type=float, default=probe.BANDWIDTH_HZ / 1e6, help="Full -6 dB pulse bandwidth (default: 12)"
+        "--bandwidth-mhz",
+        type=float,
+        default=probe.BANDWIDTH_HZ / 1e6,
+        help="Full -6 dB pulse bandwidth (default: %(default)g)",
     )
     parser.add_argument(
-        "--rates-mhz", type=float, nargs="+", default=[r / 1e6 for r in DEFAULT_RATES_HZ], help="IQ sampling rates"
+        "--rates-mhz",
+        type=float,
+        nargs="+",
+        default=[r / 1e6 for r in DEFAULT_RATES_HZ],
+        help="IQ sampling rates (default: %(default)s)",
     )
-    parser.add_argument("--upsample", type=int, default=4, help="FFT upsampling factor of the last mode (1 disables)")
+    parser.add_argument(
+        "--upsample",
+        type=int,
+        default=4,
+        help="FFT upsampling factor of the last mode; 1 disables it (default: %(default)s)",
+    )
     parser.add_argument("--output", type=Path, help="Save the errors as JSON")
     args = parser.parse_args(argv)
     if min(args.grid, args.elements, args.angles, args.upsample) < 1 or args.bandwidth_mhz <= 0:

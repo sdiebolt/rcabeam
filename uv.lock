@@ -3588,7 +3588,6 @@ dependencies = [
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and platform_machine != 'x86_64') or (python_full_version < '3.12' and sys_platform != 'darwin')" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and platform_machine != 'x86_64') or (python_full_version >= '3.12' and sys_platform != 'darwin')" },
-    { name = "rich" },
 ]
 
 [package.optional-dependencies]
@@ -3610,6 +3609,7 @@ dev = [
     { name = "ninja" },
     { name = "prek" },
     { name = "pytest" },
+    { name = "rich" },
     { name = "ruff" },
     { name = "scikit-build-core" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
@@ -3624,7 +3624,6 @@ requires-dist = [
     { name = "mach-beamform", marker = "extra == 'matrix'", specifier = ">=0.2.0" },
     { name = "napari", extras = ["all"], marker = "extra == 'viewer'", specifier = ">=0.9.2" },
     { name = "numpy", specifier = ">=2.0" },
-    { name = "rich", specifier = ">=14.0" },
 ]
 provides-extras = ["viewer", "gpu", "matrix"]
 
@@ -3635,6 +3634,7 @@ dev = [
     { name = "ninja", specifier = ">=1.11" },
     { name = "prek" },
     { name = "pytest", specifier = ">=8" },
+    { name = "rich", specifier = ">=14.0" },
     { name = "ruff", specifier = ">=0.14" },
     { name = "scikit-build-core", specifier = ">=0.10" },
     { name = "scipy" },

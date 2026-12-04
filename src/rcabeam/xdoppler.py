@@ -6,6 +6,8 @@ from typing import Literal
 
 import numpy as np
 
+from rcabeam.power import _cuda_aperture_pd
+
 
 def compound_rc_cr(iq: np.ndarray, rc_idx: np.ndarray, cr_idx: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Coherently compound RC and CR apertures separately.
@@ -51,17 +53,6 @@ def xdoppler_signal(iq: np.ndarray, rc_idx: np.ndarray, cr_idx: np.ndarray) -> n
     return s_rc * np.conj(s_cr)
 
 
-def _contiguous_span(indices: np.ndarray) -> tuple[int, int] | None:
-    """Return start/count for a contiguous index vector."""
-    idx = np.asarray(indices)
-    if idx.size == 0:
-        return None
-    start = int(idx[0])
-    if np.array_equal(idx, np.arange(start, start + idx.size)):
-        return start, int(idx.size)
-    return None
-
-
 def xdoppler_pd(
     iq: np.ndarray,
     rc_idx: np.ndarray,
@@ -93,20 +84,10 @@ def xdoppler_pd(
     """
     angle_numbers = np.arange(np.shape(iq)[-2])
     rc_idx, cr_idx = angle_numbers[rc_idx], angle_numbers[cr_idx]
-    rc_span = _contiguous_span(rc_idx)
-    cr_span = _contiguous_span(cr_idx)
-    if use_cuda and output == "abs" and rc_span is not None and cr_span is not None:
-        try:
-            from rcabeam._cuda_impl import xdoppler_pd as cuda_xdoppler_pd
-        except ImportError:
-            pass
-        else:
-            arr = np.ascontiguousarray(iq, dtype=np.complex64)
-            flat = arr.reshape((-1, arr.shape[-2], arr.shape[-1]))
-            out = np.empty(flat.shape[0], dtype=np.float32)
-            cuda_xdoppler_pd(flat, out, rc_span[0], rc_span[1], cr_span[0], cr_span[1])
-            return out.reshape(arr.shape[:-2])
-
+    if use_cuda and output == "abs":
+        pd = _cuda_aperture_pd("xdoppler_pd", iq, rc_idx, cr_idx)
+        if pd is not None:
+            return pd
     sx = np.mean(xdoppler_signal(iq, rc_idx, cr_idx), axis=-1)
     if output == "abs":
         return np.abs(sx)

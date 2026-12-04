@@ -1,12 +1,10 @@
-"""Beamform simulated spinning-ball RF with rcabeam and compare the Doppler velocity with the analytic field.
+"""Beamform the spinning-ball recording with rcabeam and score each method against the true ball.
 
-The RF comes from Field II (see ``field_ii.py``). Each acquisition mode converts the same RF to IQ the way the
-Vantage would: ``bs100bw`` is direct quadrature sampling at 15 MS/s, whose Q sample is taken a quarter carrier period
-after I, and ``ideal-15`` and ``ideal-30`` demodulate by mixing and lowpass filtering at 15 and 30 MS/s.
+The acquisition modes are described in ``field_ii.iq_from_rf``.
 """
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 
 import numpy as np
 from rich.table import Table
@@ -21,9 +19,10 @@ from rcabeam import (
     xdoppler_velocity,
 )
 from support import probe
-from validation.spinning_ball.field_ii import SOUND_SPEED, Ball, Sequence, Tissue, iq_from_rf, kasai_axial_velocity
+from validation.spinning_ball.field_ii import SOUND_SPEED, Ball, Sequence, Tissue, iq_from_rf
 
-MODES = ("ideal-15", "bs100bw")  # ``ideal-30`` is also available; it keeps twice the noise bandwidth.
+ALL_MODES = ("ideal-15", "ideal-30", "bs100bw", "bs100bw-retimed", "bs100bw-aa", "bs100bw-aa-retimed")
+MODES = ("ideal-15", "bs100bw")  # The default; ``ideal-30`` keeps twice the noise bandwidth.
 METHODS = {
     "opw": "OPW",
     "xdoppler": "XDoppler",
@@ -51,15 +50,18 @@ class Recording:
     tissue: Tissue | None = None
     tissue_rc: np.ndarray | None = None
     tissue_cr: np.ndarray | None = None
+    scale: float | None = None  # Field II to RF scale of the ball, which the tissue must share.
 
 
-def _plain(value):
-    return {k: tuple(v) if isinstance(v, list) else v for k, v in value.items()}
+def _from_meta(cls, value):
+    """Rebuild a parameter dataclass from JSON, ignoring fields that no longer exist."""
+    names = {f.name for f in fields(cls)}
+    return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in value.items() if k in names})
 
 
 def save(path, recording: Recording):
     """Write the RF and the parameters that generated it."""
-    meta = dict(ball=asdict(recording.ball), sequence=asdict(recording.sequence))
+    meta = dict(ball=asdict(recording.ball), sequence=asdict(recording.sequence), scale=recording.scale)
     arrays = {}
     if recording.tissue is not None:
         meta["tissue"] = asdict(recording.tissue)
@@ -71,16 +73,17 @@ def load(path) -> Recording:
     """Read ``save`` output."""
     with np.load(path, allow_pickle=False) as data:
         meta = json.loads(str(data["meta"]))
-        tissue = Tissue(**_plain(meta["tissue"])) if "tissue" in meta else None
+        tissue = _from_meta(Tissue, meta["tissue"]) if "tissue" in meta else None
         return Recording(
-            Ball(**_plain(meta["ball"])),
-            Sequence(**_plain(meta["sequence"])),
+            _from_meta(Ball, meta["ball"]),
+            _from_meta(Sequence, meta["sequence"]),
             data["rc"],
             data["cr"],
             float(data["t_start"]),
             tissue,
             data["tissue_rc"] if tissue else None,
             data["tissue_cr"] if tissue else None,
+            meta.get("scale"),
         )
 
 
@@ -170,14 +173,6 @@ def acquire(rc, cr, t_start, mode, clutter_rank=0):
     return np.ascontiguousarray(iq_rc), np.ascontiguousarray(iq_cr), rate
 
 
-def reconstruct(rc, cr, t_start, sequence: Sequence, mode, grid, *, fnumber=1.0):
-    """Beamformed OPW IQ ``(x, z, y, frames)`` of one acquisition mode."""
-    iq_rc, iq_cr, rate = acquire(rc, cr, t_start, mode)
-    return beamform_ensemble(
-        iq_rc, iq_cr, sequence.angles, sequence.arrival_start(t_start), grid, _geometry(rate, fnumber)
-    )
-
-
 def power_maps(rc, cr, t_start, sequence: Sequence, mode, grid, *, methods=tuple(METHODS), fnumber=1.0, clutter_rank=0):
     """Frame-reduced map of every method for one acquisition mode, plus the OPW IQ for velocity estimation.
 
@@ -197,26 +192,35 @@ def power_maps(rc, cr, t_start, sequence: Sequence, mode, grid, *, methods=tuple
 
 
 def _regions(ball: Ball, grid):
+    """Grid coordinates ``(gx, gy, gz)``, distance to the ball center, and the scored core of the ball."""
     x, z, y = grid
     gx, gz, gy = np.meshgrid(x, z, y, indexing="ij")
     radius = np.sqrt((gx - ball.center[0]) ** 2 + (gy - ball.center[1]) ** 2 + (gz - ball.center[2]) ** 2)
-    return gx, gy, gz, radius
+    return gx, gy, gz, radius, radius <= EVALUATION_RADIUS * ball.radius
 
 
-def score_velocity(iq, ball: Ball, sequence: Sequence, grid):
-    """Axial-velocity errors of an IQ ensemble inside the evaluated part of the ball."""
-    gx, gy, _gz, radius = _regions(ball, grid)
-    inside = radius <= EVALUATION_RADIUS * ball.radius
-    truth = ball.axial_velocity(gx, gy)
-    velocity = kasai_axial_velocity(iq, sequence.prf_hz)
+def _velocity_scores(velocity, truth, inside, limit=None):
+    """Errors of a velocity map in the core; with ``limit``, the RMSE is also split at that speed."""
     error = (velocity - truth)[inside]
-    return dict(
+    rmse = lambda e: float(np.sqrt(np.mean(e**2)) * 1e3) if e.size else float("nan")  # noqa: E731
+    scores = dict(
         bias_mm_s=float(error.mean() * 1e3),
-        rmse_mm_s=float(np.sqrt(np.mean(error**2)) * 1e3),
+        rmse_mm_s=rmse(error),
         correlation=float(np.corrcoef(truth[inside], velocity[inside])[0, 1]),
         slope=float(np.polyfit(truth[inside], velocity[inside], 1)[0]),
         velocity=velocity,
     )
+    if limit is not None:
+        fast = np.abs(truth[inside]) > limit
+        scores.update(rmse_slow_mm_s=rmse(error[~fast]), rmse_fast_mm_s=rmse(error[fast]))
+    return scores
+
+
+def score_velocity(iq, ball: Ball, sequence: Sequence, grid):
+    """Kasai axial-velocity errors of an IQ ensemble inside the core of the ball."""
+    gx, gy, _, _, core = _regions(ball, grid)
+    velocity = kasai_velocity(iq, 1 / sequence.prf_hz, probe.CENTER_HZ, c=SOUND_SPEED)
+    return _velocity_scores(velocity, ball.axial_velocity(gx, gy), core)
 
 
 def homogeneity_degree(rc, cr, t_start, sequence: Sequence, ball: Ball, grid, methods):
@@ -226,8 +230,7 @@ def homogeneity_degree(rc, cr, t_start, sequence: Sequence, ball: Ball, grid, me
     "within 6 dB" thresholds are only comparable once each map is brought to an amplitude scale (``map ** (1 / d)``).
     Measured on noise-free RF, doubling it.
     """
-    _, _, _, radius = _regions(ball, grid)
-    core = radius <= EVALUATION_RADIUS * ball.radius
+    core = _regions(ball, grid)[-1]
     single, double = (
         power_maps(rc * np.float32(k), cr * np.float32(k), t_start, sequence, REFERENCE_MODE, grid, methods=methods)[0]
         for k in (1.0, 2.0)
@@ -242,9 +245,8 @@ def score_map(values, ball: Ball, grid, degree=2.0):
     variation of the amplitude inside the core; ``dice`` overlaps the true ball with the voxels within 6 dB of the
     core median; ``center_mm`` is the distance between the centroids of that segmentation and of the ball.
     """
-    gx, gy, gz, radius = _regions(ball, grid)
+    gx, gy, gz, radius, core = _regions(ball, grid)
     amplitude = np.maximum(values.astype(np.float64), 0.0) ** (1.0 / degree)
-    core = radius <= EVALUATION_RADIUS * ball.radius
     background = radius > 1.6 * ball.radius
     segmented = amplitude >= 0.5 * np.median(amplitude[core])
     truth = radius <= ball.radius
@@ -261,8 +263,7 @@ def score_map(values, ball: Ball, grid, degree=2.0):
 
 def relative_difference(a, b, ball: Ball, grid):
     """Relative L2 difference of two maps inside the core, after scaling each to unit norm there."""
-    _, _, _, radius = _regions(ball, grid)
-    core = radius <= EVALUATION_RADIUS * ball.radius
+    core = _regions(ball, grid)[-1]
     a, b = np.maximum(a[core], 0.0), np.maximum(b[core], 0.0)
     return float(np.linalg.norm(a / np.linalg.norm(a) - b / np.linalg.norm(b)))
 
@@ -305,22 +306,6 @@ def run(
     return grid, velocity, scores
 
 
-def _estimator_scores(velocity, truth, inside, limit):
-    """Errors of a velocity map in the ball, split by whether the true velocity exceeds the Kasai Nyquist limit."""
-    error = (velocity - truth)[inside]
-    fast = np.abs(truth[inside]) > limit
-    rmse = lambda e: float(np.sqrt(np.mean(e**2)) * 1e3) if e.size else float("nan")  # noqa: E731
-    return dict(
-        bias_mm_s=float(error.mean() * 1e3),
-        rmse_mm_s=rmse(error),
-        rmse_slow_mm_s=rmse(error[~fast]),
-        rmse_fast_mm_s=rmse(error[fast]),
-        correlation=float(np.corrcoef(truth[inside], velocity[inside])[0, 1]),
-        slope=float(np.polyfit(truth[inside], velocity[inside], 1)[0]),
-        velocity=velocity,
-    )
-
-
 def velocity_estimators(
     recording: Recording,
     *,
@@ -341,8 +326,7 @@ def velocity_estimators(
     if recording.tissue is None:
         clutter_rank = 0
     grid = volume_grid(ball, step)
-    gx, gy, _, radius = _regions(ball, grid)
-    inside = radius <= EVALUATION_RADIUS * ball.radius
+    gx, gy, _, _, inside = _regions(ball, grid)
     truth = ball.axial_velocity(gx, gy)
     rc, cr = total_rf(recording, snr_db)
     f0, period = probe.CENTER_HZ, 2.0 / sequence.prf_hz
@@ -359,7 +343,7 @@ def velocity_estimators(
     estimates[f"XDoppler on RC-FMAS, {window}x{window}x{window} average"] = xdoppler_velocity(
         fmas_rc, fmas_cr, period, f0, window=window
     )
-    scores = {name: _estimator_scores(v, truth, inside, limit) for name, v in estimates.items()}
+    scores = {name: _velocity_scores(v, truth, inside, limit) for name, v in estimates.items()}
     for name in scores:
         estimator = "kasai" if name.startswith("Kasai") else "xdoppler"
         scores[name]["nyquist_mm_s"] = nyquist_velocity(period, f0, estimator=estimator) * 1e3
@@ -391,7 +375,7 @@ def render_estimators(console, recording: Recording, snr_db, clutter_rank, score
         )
     console.print(table)
     console.print(
-        "[dim]mm/s inside 0.7 of the ball radius. All rows use RC from even frames and CR from odd ones "
+        f"[dim]mm/s inside {EVALUATION_RADIUS:g} of the ball radius. All rows use RC from even frames and CR from odd ones "
         "(volume period of two frames). 'Below' and 'above' split the voxels by the "
         "Kasai Nyquist limit of the staggered sequence.[/dim]"
     )
@@ -406,8 +390,7 @@ def sweep(recording: Recording, ranks, *, methods=tuple(METHODS), snr_db=20.0, s
     ball, sequence, t_start = recording.ball, recording.sequence, recording.t_start
     grid = volume_grid(ball, step)
     degrees = homogeneity_degree(recording.rc, recording.cr, t_start, sequence, ball, grid, methods)
-    _, _, _, radius = _regions(ball, grid)
-    core = radius <= EVALUATION_RADIUS * ball.radius
+    core = _regions(ball, grid)[-1]
     rc, cr = total_rf(Recording(ball, sequence, recording.rc, recording.cr, t_start), snr_db)
     reference = power_maps(rc, cr, t_start, sequence, REFERENCE_MODE, grid, methods=("opw",))[0]["opw"][core].mean()
     velocity, scores, kept = {}, {}, {}
@@ -519,7 +502,7 @@ def render_sweep(console, recording: Recording, snr_db, velocity, scores, kept):
         )
     console.print(table)
     console.print(
-        "[dim]OPW axial velocity inside 0.7 of the radius; power kept is OPW core power against the ball alone.[/dim]\n"
+        f"[dim]OPW axial velocity inside {EVALUATION_RADIUS:g} of the radius; power kept is OPW core power against the ball alone.[/dim]\n"
     )
     for key, label, fmt in (("contrast_db", "Contrast (dB)", "{:.1f}"), ("dice", "Dice", "{:.2f}")):
         table = Table(title=f"{label} by clutter rank")
@@ -534,7 +517,7 @@ def render_sweep(console, recording: Recording, snr_db, velocity, scores, kept):
 
 def render(console, recording: Recording, snr_db, clutter_rank, velocity, scores):
     ball, sequence = recording.ball, recording.sequence
-    nyquist = SOUND_SPEED * sequence.prf_hz / (4 * probe.CENTER_HZ)
+    nyquist = nyquist_velocity(1 / sequence.prf_hz, probe.CENTER_HZ, c=SOUND_SPEED)
     title = (
         f"{ball.scatterers:,} scatterers, radius {ball.radius * 1e3:g} mm, edge speed {ball.omega * ball.radius * 1e3:g} mm/s "
         f"(Nyquist {nyquist * 1e3:.1f} mm/s), {len(sequence.angles_deg)} angles, {sequence.frames} frames at "
@@ -553,7 +536,7 @@ def render(console, recording: Recording, snr_db, clutter_rank, velocity, scores
         )
     console.print(table)
     console.print(
-        "[dim]Kasai lag-1 against the rigid-rotation field, inside 0.7 of the radius. Slope is estimated/true velocity.[/dim]\n"
+        f"[dim]Kasai lag-1 against the rigid-rotation field, inside {EVALUATION_RADIUS:g} of the radius. Slope is estimated/true velocity.[/dim]\n"
     )
     table = Table(title="Frame-reduced map of each method against the true ball")
     for label in ("Method", "Mode", "d", "Contrast", "Dice", "CV", "Centre mm", f"vs {REFERENCE_MODE}"):

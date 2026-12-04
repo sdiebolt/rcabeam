@@ -23,11 +23,11 @@ def nyquist_velocity(volume_period: float, f0: float, *, estimator: str = "kasai
     Parameters
     ----------
     volume_period
-        Time between two volumes, in seconds: the interval over which one lag of the Kasai estimator integrates.
+        Time between two volumes of the same aperture, in seconds.
     f0
         Center frequency in Hz.
     estimator
-        `kasai` (c / 4 f0 T) or `xdoppler` (c / 2 f0 T: each of its two lags covers half the volume period).
+        `kasai` (``c / (4 f0 T)``) or `xdoppler` (``c / (2 f0 T)``, as its lags span half a period).
     c
         Speed of sound in m/s.
 
@@ -46,21 +46,14 @@ def _box_mean(values: NDArray, size: int, axes: tuple[int, ...]) -> NDArray:
     if size == 1:
         return values
     before = size // 2
-    after = size - 1 - before
     for axis in axes:
         pads = [(0, 0)] * values.ndim
-        pads[axis] = (before, after)
-        padded = np.pad(values, pads, mode="edge")
-        cumulative = np.cumsum(padded, axis=axis, dtype=np.complex128 if np.iscomplexobj(values) else np.float64)
-        upper = np.take(cumulative, np.arange(size - 1, padded.shape[axis]), axis=axis)
-        lower = np.concatenate(
-            [
-                np.zeros_like(np.take(cumulative, [0], axis=axis)),
-                np.take(cumulative, np.arange(0, padded.shape[axis] - size), axis=axis),
-            ],
-            axis=axis,
-        )
-        values = (upper - lower) / size
+        pads[axis] = (before, size - 1 - before)
+        padded = np.moveaxis(np.pad(values, pads, mode="edge"), axis, -1)
+        cumulative = np.cumsum(padded, axis=-1, dtype=np.complex128 if np.iscomplexobj(values) else np.float64)
+        # A leading zero makes each window sum the difference of two cumulative sums.
+        cumulative = np.concatenate([np.zeros_like(cumulative[..., :1]), cumulative], axis=-1)
+        values = np.moveaxis((cumulative[..., size:] - cumulative[..., :-size]) / size, -1, axis)
     return values
 
 

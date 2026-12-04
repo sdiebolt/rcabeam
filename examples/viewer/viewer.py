@@ -24,6 +24,7 @@ def show_volumes(
     normalized unless a shared reference is explicitly provided by the caller.
     A name-to-peak dictionary shares a scale only for the specified layers.
     """
+    # Qt's Wayland backend does not support napari's OpenGL canvas well; use X11 (XWayland) unless set otherwise.
     if sys.platform.startswith("linux"):
         os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
     import napari

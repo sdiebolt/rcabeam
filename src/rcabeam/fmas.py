@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from rcabeam.power import power_doppler
-from rcabeam.xdoppler import _contiguous_span
+from rcabeam.power import _cuda_aperture_pd, power_doppler
 
 
 def signed_sqrt(x: np.ndarray) -> np.ndarray:
@@ -62,7 +61,6 @@ def rc_fmas_pd(iq: np.ndarray, rc_idx: np.ndarray, cr_idx: np.ndarray, *, use_cu
         Indices of row-transmit / column-receive angles.
     cr_idx
         Indices of column-transmit / row-receive angles.
-
     use_cuda
         Use CUDA for contiguous RC/CR angle ranges.
 
@@ -73,17 +71,8 @@ def rc_fmas_pd(iq: np.ndarray, rc_idx: np.ndarray, cr_idx: np.ndarray, *, use_cu
     """
     angle_numbers = np.arange(np.shape(iq)[-2])
     rc_idx, cr_idx = angle_numbers[rc_idx], angle_numbers[cr_idx]
-    rc_span = _contiguous_span(rc_idx)
-    cr_span = _contiguous_span(cr_idx)
-    if use_cuda and rc_span is not None and cr_span is not None:
-        try:
-            from rcabeam._cuda_impl import rc_fmas_pd as cuda_rc_fmas_pd
-        except ImportError:
-            pass
-        else:
-            arr = np.ascontiguousarray(iq, dtype=np.complex64)
-            flat = arr.reshape((-1, arr.shape[-2], arr.shape[-1]))
-            out = np.empty(flat.shape[0], dtype=np.float32)
-            cuda_rc_fmas_pd(flat, out, rc_span[0], rc_span[1], cr_span[0], cr_span[1])
-            return out.reshape(arr.shape[:-2])
+    if use_cuda:
+        pd = _cuda_aperture_pd("rc_fmas_pd", iq, rc_idx, cr_idx)
+        if pd is not None:
+            return pd
     return power_doppler(rc_fmas(iq, rc_idx, cr_idx))

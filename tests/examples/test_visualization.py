@@ -1,6 +1,5 @@
 """The default viewer uses one frame and shares scales only for comparable layers."""
 
-import importlib
 import io
 import sys
 from types import SimpleNamespace
@@ -9,15 +8,13 @@ import numpy as np
 import pytest
 from rich.console import Console
 
-
-@pytest.fixture
-def visualization(monkeypatch):
-    return importlib.import_module("examples.viewer.rca_visualization")
+from examples.viewer import matrix_helpers
+from examples.viewer import rca_visualization as visualization
 
 
 @pytest.mark.parametrize("show", [False, True])
 @pytest.mark.parametrize("matrix", [False, True])
-def test_all_methods_one_frame_and_selective_normalization(visualization, monkeypatch, show, matrix):
+def test_all_methods_one_frame_and_selective_normalization(monkeypatch, show, matrix):
     raw = [np.ones((2, 1, 2, 1), np.complex64)] * 2
     grid = (np.arange(2), np.arange(3), np.arange(4))
     shape = (2, 3, 4)
@@ -68,9 +65,7 @@ def test_all_methods_one_frame_and_selective_normalization(visualization, monkey
 
 
 @pytest.mark.parametrize("installed", [False, True])
-def test_optional_fpm_uses_matched_axes(visualization, monkeypatch, installed):
-    from examples.viewer import matrix_helpers
-
+def test_optional_fpm_uses_matched_axes(monkeypatch, installed):
     monkeypatch.setitem(sys.modules, "mach", SimpleNamespace() if installed else None)
     grid = (np.arange(2), np.arange(3), np.arange(4))
     calls = []
@@ -92,7 +87,7 @@ def test_optional_fpm_uses_matched_axes(visualization, monkeypatch, installed):
         assert volume is None and not calls
 
 
-def test_invalid_volume_prevents_opening_viewer(visualization, monkeypatch):
+def test_invalid_volume_prevents_opening_viewer(monkeypatch):
     pytest.importorskip("cupy")
     raw = [np.ones((2, 1, 2, 1), np.complex64)] * 2
     monkeypatch.setattr(visualization, "ensemble_scene", lambda *args: (raw, np.zeros(2), (np.arange(2),) * 3, None))
@@ -104,7 +99,7 @@ def test_invalid_volume_prevents_opening_viewer(visualization, monkeypatch):
         visualization.main()
 
 
-def test_real_gpu_all_method_headless_smoke(visualization, monkeypatch):
+def test_real_gpu_all_method_headless_smoke(monkeypatch):
     pytest.importorskip("cupy")
     scene = visualization.ensemble_scene
     monkeypatch.setattr(visualization, "ensemble_scene", lambda *args: scene(3, 4, 2, 1))
@@ -116,7 +111,7 @@ def test_real_gpu_all_method_headless_smoke(visualization, monkeypatch):
 
 
 @pytest.mark.parametrize("scene", ["mixture", "filtered"])
-def test_filtered_stsw_comparison_and_archive(visualization, monkeypatch, tmp_path, scene):
+def test_filtered_stsw_comparison_and_archive(monkeypatch, tmp_path, scene):
     raw = np.ones((2, 3, 4, 200), np.complex64)
     grid = (np.arange(2), np.arange(1), np.arange(3))
     inputs = (raw, raw)
@@ -169,3 +164,10 @@ def test_filtered_stsw_comparison_and_archive(visualization, monkeypatch, tmp_pa
     assert opts["ndisplay"] == 2 and opts["slice_y"] == 2 and opts["grid_shape"] == (1, 2)
     assert set(opts["weight_layers"]) == set(visualization.WEIGHTS)
     assert opts["reference_peak"] == {}
+
+
+def test_matrix_positions_are_a_centered_grid():
+    positions = matrix_helpers._matrix_positions(4, 0.3e-3)
+    assert positions.shape == (16, 3) and positions.dtype == np.float32
+    np.testing.assert_allclose(positions.mean(axis=0), 0, atol=1e-9)
+    np.testing.assert_allclose(np.unique(positions[:, 0]), np.array([-1.5, -0.5, 0.5, 1.5]) * 0.3e-3, rtol=1e-6)

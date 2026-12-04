@@ -1,10 +1,11 @@
-"""The fiber-phantom BTI check: its simulator, and orientation recovery on a small phantom."""
+"""The fiber-phantom simulator, and orientation recovery on a small phantom."""
 
 import numpy as np
 import pytest
 
 from rcabeam.sim import simulate_point
 from validation import bti
+from validation import bti_compare as compare
 
 
 @pytest.mark.parametrize("config", ["RC", "CR"])
@@ -33,17 +34,21 @@ def test_fiber_phantom_follows_its_orientation():
 
 
 def test_estimators_recover_fiber_orientation_and_anisotropy():
-    report = bti.run(orientations=(20.0, 110.0), elements=48, n_fibers=600, extent_m=8e-3, subaperture=19)
-    fibers = [row for row in report["rows"] if row["theta_true_deg"] is not None]
-    isotropic = [row for row in report["rows"] if row["theta_true_deg"] is None]
-    assert {row["method"] for row in report["rows"]} == {"Cross-BTI", "FMAS-BTI"}
+    setup = compare.Setup(elements=48, angle_count=16, fibers=600, extent_m=8e-3, subaperture=19, depths_m=(7.5e-3,))
+    phantoms = [compare.Scenario(f"fibers {t:g}", "sweep", t, t) for t in (20.0, 110.0)]
+    phantoms.append(compare.Scenario("isotropic", "isotropic", None, None))
+    rows = [
+        row
+        for number, phantom in enumerate(phantoms)
+        for row in compare.evaluate(phantom, setup, number, references=False)
+        if row["method"] in (compare.CROSS, compare.FMAS)
+    ]
+    fibers = [row for row in rows if row["theta_true_deg"] is not None]
+    isotropic = [row for row in rows if row["theta_true_deg"] is None]
     assert all(row["error_deg"] < 15 for row in fibers), fibers
-    assert min(row["fa"] for row in fibers) > 3 * max(row["fa"] for row in isotropic)
+    assert min(row["anisotropy"] for row in fibers) > 3 * max(row["anisotropy"] for row in isotropic)
 
 
-def test_rejects_invalid_arguments():
-    for argv in (["--subaperture", "4"], ["--subaperture", "31", "--elements", "24"], ["--elements", "8"]):
-        with pytest.raises(SystemExit, match="2"):
-            bti.main(argv)
+def test_rejects_an_unknown_configuration():
     with pytest.raises(ValueError, match="config"):
         bti.simulate_scatterers(np.zeros((1, 3)), np.ones(1), bti.probe(4), np.zeros(1), 10, 0.0, "XY")

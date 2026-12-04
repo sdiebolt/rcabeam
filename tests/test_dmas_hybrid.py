@@ -1,37 +1,35 @@
+"""Hybrid DMAS against conventional DMAS, and its frame chunking, start times and input checks."""
+
 import numpy as np
 import pytest
 
-from rcabeam import RCAGeometry, dmas_ccf_acf_core, ensemble_pd_from_channels, simulate_point
-from rcabeam.sim import _delay_numpy
+from rcabeam import RCAGeometry, ensemble_pd_from_channels, simulate_point
 
 FRAMES = 21
 T_START = 2e-6
 
 
-def _scene():
+@pytest.fixture(scope="module")
+def scene(random_iq):
     """Noisy point target with slow-time phase on a small RCA."""
     rng = np.random.default_rng(3)
     el = np.linspace(-1.5e-3, 1.5e-3, 12)
     geom = RCAGeometry(x_el=el, y_el=el, fs=20e6, f_demod=15e6, fnumber=1)
     angles = np.linspace(-0.12, 0.12, 4)
     grid = (np.linspace(-1e-3, 1e-3, 5), np.linspace(6e-3, 9e-3, 40), np.linspace(-1e-3, 1e-3, 4))
+    ramp = np.exp(0.3j * np.arange(FRAMES))
     raw = []
     for config in ("RC", "CR"):
-        data = np.stack(
-            [
-                simulate_point(geom, angles, (0.0, 7.5e-3, 0.3e-3), 300, T_START, config) * np.exp(0.3j * t)
-                for t in range(FRAMES)
-            ],
-            axis=-1,
-        )
-        data = data + 0.05 * (rng.normal(size=data.shape) + 1j * rng.normal(size=data.shape))
+        data = simulate_point(geom, angles, (0.0, 7.5e-3, 0.3e-3), 300, T_START, config)[..., None] * ramp
+        data = data + 0.05 * random_iq(rng, data.shape, complex)
         raw.append(data.astype(np.complex64))
     return raw, angles, grid, geom
 
 
-def test_matches_conventional_dmas():
+@pytest.mark.cuda_extension
+def test_matches_conventional_dmas(scene):
     pytest.importorskip("cupy")
-    (rc, cr), angles, grid, geom = _scene()
+    (rc, cr), angles, grid, geom = scene
     conventional = ensemble_pd_from_channels(rc, cr, angles, T_START, grid, geom, method="dmas")
     hybrid = ensemble_pd_from_channels(rc, cr, angles, T_START, grid, geom, method="dmas_hybrid")
     assert hybrid.shape == conventional.shape
@@ -42,11 +40,11 @@ def test_matches_conventional_dmas():
 
 
 @pytest.mark.parametrize("chunk", [1, 5, 128])
-def test_frame_chunk_does_not_change_the_mean(chunk):
+def test_frame_chunk_does_not_change_the_mean(scene, chunk):
     cp = pytest.importorskip("cupy")
     from rcabeam.dmas.hybrid import HybridDmasWorkspace
 
-    (rc, cr), angles, grid, geom = _scene()
+    (rc, cr), angles, grid, geom = scene
     device = [cp.asarray(v) for v in (rc, cr)]
     reference = HybridDmasWorkspace(rc.shape, angles, T_START, grid, geom, frame_chunk=FRAMES).reconstruct(*device)
     actual = HybridDmasWorkspace(rc.shape, angles, T_START, grid, geom, frame_chunk=chunk).reconstruct(*device)
@@ -55,11 +53,11 @@ def test_frame_chunk_does_not_change_the_mean(chunk):
     )
 
 
-def test_per_angle_start_times_match_scalar():
+def test_per_angle_start_times_match_scalar(scene):
     cp = pytest.importorskip("cupy")
     from rcabeam.dmas.hybrid import HybridDmasWorkspace
 
-    (rc, cr), angles, grid, geom = _scene()
+    (rc, cr), angles, grid, geom = scene
     device = [cp.asarray(v) for v in (rc, cr)]
     scalar = HybridDmasWorkspace(rc.shape, angles, T_START, grid, geom).reconstruct(*device)
     per_angle = HybridDmasWorkspace(rc.shape, angles, np.full(len(angles), T_START), grid, geom).reconstruct(*device)
@@ -68,11 +66,11 @@ def test_per_angle_start_times_match_scalar():
     )
 
 
-def test_guards():
+def test_guards(scene):
     cp = pytest.importorskip("cupy")
     from rcabeam.dmas.hybrid import HybridDmasWorkspace
 
-    (rc, cr), angles, grid, geom = _scene()
+    (rc, cr), angles, grid, geom = scene
     with pytest.raises(ValueError, match="frame chunk"):
         HybridDmasWorkspace(rc.shape, angles, T_START, grid, geom, frame_chunk=0)
     workspace = HybridDmasWorkspace(rc.shape, angles, T_START, grid, geom)
@@ -84,9 +82,12 @@ def test_guards():
         HybridDmasWorkspace(rc.shape, angles, T_START, (grid[0], grid[1][::-1], grid[2]), geom)
 
 
-@pytest.mark.cuda_extension
-def test_affine_iq_on_depth_knots():
-    """Broadside control: affine IQ makes linear interpolation exact, so DMAS has a known result."""
+def test_affine_iq_on_depth_knots(random_iq, delay_reference, dmas_reference):
+    """Hybrid DMAS is exact when linear interpolation is.
+
+    The hybrid delays samples at depth knots and interpolates between them. With broadside
+    angles, voxels on the knots and IQ affine in fast time, both interpolations are exact.
+    """
     cp = pytest.importorskip("cupy")
     from rcabeam.dmas.hybrid import HybridDmasWorkspace, _cuda_module, _prepare
 
@@ -100,19 +101,11 @@ def test_affine_iq_on_depth_knots():
     rng = np.random.default_rng(42)
     raw = []
     for _ in range(2):
-        coefficients = rng.standard_normal((2, 4, 3, 35)) + 1j * rng.standard_normal((2, 4, 3, 35))
+        coefficients = random_iq(rng, (2, 4, 3, 35), complex)
         raw.append(np.complex64(coefficients[0] + np.arange(260)[:, None, None, None] * coefficients[1] / 200))
-    frames = []
-    for t in range(35):
-        r, q = (
-            _delay_numpy(data[..., t], angles, 2e-6, grid, geom, cfg, channels_out=True)  # ty: ignore[not-subscriptable]
-            for cfg, data in zip(("RC", "CR"), raw, strict=True)
-        )
-        dm, ccf, acf = dmas_ccf_acf_core(r[0], q[0], r[1], q[1], ccf_norm=r[2] + q[2])
-        frames.append(dm * ccf * acf)
-    expected = np.mean(frames, axis=0)
+    expected = dmas_reference(*delay_reference(*raw, angles, 2e-6, grid, geom))
     # A non-default step and slab size exercise the table construction directly.
-    reconstruct = _prepare(raw[0].shape, grid, geom, angles, 2e-6, 0.75, 3, _cuda_module(), True)
+    reconstruct = _prepare(raw[0].shape, grid, geom, angles, 2e-6, 0.75, 3, _cuda_module())
     device = [cp.asarray(v) for v in raw]
     results = [cp.asnumpy(reconstruct(device))]
     # Frame chunks of 32 (plus a three-frame tail), 16 and 128 must all agree.
